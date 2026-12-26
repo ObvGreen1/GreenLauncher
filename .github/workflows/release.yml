@@ -1,0 +1,38 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      # Link the C runtime in, so users need no Visual C++ redistributable.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v5
+
+      # Build outside the checkout so nothing already in target/ can be reused.
+      - name: Test and build
+        shell: bash
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          cargo test --release --locked
+          cargo build --release --locked
+          mkdir dist
+          cp "$CARGO_TARGET_DIR/release/GreenLauncher.exe" LICENSE dist/
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zip="GreenLauncher-${GITHUB_REF_NAME#v}-windows.zip"
+          (cd dist && 7z a "../$zip" .)
+          gh release create "$GITHUB_REF_NAME" "$zip" dist/GreenLauncher.exe \
+            --title "GreenLauncher ${GITHUB_REF_NAME#v}" \
+            --notes "Windows 10 or newer, 64-bit. Download GreenLauncher.exe and run it, no install needed. Java is downloaded automatically when a game needs it. The exe is unsigned, so SmartScreen may warn: choose More info, then Run anyway."
