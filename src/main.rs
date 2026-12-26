@@ -7,6 +7,7 @@ mod modrinth;
 mod net;
 mod theme;
 mod ui;
+mod widgets;
 
 fn main() -> eframe::Result {
     data::ensure_dirs();

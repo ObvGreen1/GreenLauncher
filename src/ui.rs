@@ -1,16 +1,18 @@
 //! Main window, dialogs and console.
 
-use crate::data::{self, format_time, Account, Instance, Loader, ProxyType, Settings};
+use crate::data::{self, Account, Instance, Loader, ProxyType, Settings};
 use crate::game::{self, VersionEntry};
 use crate::launch::{self, ChildSlot, Event};
 use crate::modrinth::{self, Hit, Kind};
 use crate::theme::{self, Palette};
 use crate::net;
-use eframe::egui::{self, Color32, RichText, Rounding, Sense, Stroke};
-use std::collections::HashMap;
+use crate::widgets::{self, Icon};
+use eframe::egui::{self, RichText, Rounding, Sense, Stroke};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const TYPES: [(&str, &str); 5] = [
     ("Releases", "release"),
@@ -73,6 +75,8 @@ pub struct App {
     instances: Vec<Instance>,
     selected: Option<String>,
     search: String,
+    /// Names of the groups folded away in the grid.
+    collapsed: HashSet<String>,
     /// Instance id -> process slot. Present while starting or running.
     running: HashMap<String, ChildSlot>,
     started: HashMap<String, bool>,
@@ -113,19 +117,6 @@ fn modal(title: &str, size: [f32; 2]) -> egui::Window<'_> {
         .default_pos([500.0, 320.0])
 }
 
-/// Small solid block used as the only decorative element in the interface.
-fn mark(ui: &mut egui::Ui, size: egui::Vec2, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().rect_filled(rect, Rounding::same(2.0), color);
-}
-
-/// Section caption followed by a hairline, so the rule carries structure.
-fn section_label(ui: &mut egui::Ui, p: &Palette, text: &str) {
-    let response = ui.label(RichText::new(text).color(p.muted).strong().size(11.0));
-    ui.painter().hline(response.rect.x_range(), response.rect.max.y + 4.0, Stroke::new(1.0_f32,p.border));
-    ui.add_space(7.0);
-}
-
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, auto_launch: Option<String>) -> Self {
         let settings = data::load_settings();
@@ -140,6 +131,7 @@ impl App {
             instances: data::load_instances(),
             selected: None,
             search: String::new(),
+            collapsed: HashSet::new(),
             running: HashMap::new(),
             started: HashMap::new(),
             events_tx,
@@ -329,144 +321,153 @@ impl App {
             }
             ui.close_menu();
         }
-        if ui.button("Create desktop shortcut").clicked() {
+        if ui.button("Delete").clicked() {
+            self.confirm_delete = Some(inst.id.clone());
+            ui.close_menu();
+        }
+        if ui.button("Create shortcut").clicked() {
             self.alert = Some(match launch::create_shortcut(inst) {
                 Ok(()) => "Shortcut created on the desktop.".into(),
                 Err(e) => format!("Shortcut failed: {e}"),
             });
             ui.close_menu();
         }
-        if ui.button("Delete").clicked() {
-            self.confirm_delete = Some(inst.id.clone());
-            ui.close_menu();
-        }
     }
 
     fn main_window(&mut self, ctx: &egui::Context) {
         let p = theme::palette(&self.settings.theme);
-        let bar = egui::Frame::none().fill(p.background).inner_margin(egui::Margin::symmetric(18.0, 12.0));
-
-        egui::TopBottomPanel::top("top").frame(bar).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                mark(ui, egui::vec2(9.0, 9.0), p.accent);
-                ui.add_space(8.0);
-                ui.label(RichText::new("GreenLauncher").color(p.text).strong().size(17.0));
-                ui.add_space(20.0);
-                let search = ui.add(
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Search instances")
-                        .desired_width(f32::INFINITY)
-                        .frame(false),
-                );
-                ui.painter().hline(search.rect.x_range(), search.rect.max.y + 3.0, Stroke::new(1.0_f32,p.border));
-            });
-            let rect = ui.max_rect();
-            ui.painter().hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0_f32,p.border));
-        });
-
-        egui::TopBottomPanel::bottom("bottom").frame(bar).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let total: u64 = self.instances.iter().map(|i| i.playtime_seconds).sum();
-                ui.label(RichText::new(format_time(total)).monospace().size(13.0).strong());
-                ui.add_space(6.0);
-                ui.label(RichText::new("total playtime").color(p.muted).size(12.0));
-                ui.add_space(20.0);
-                match self.selected_instance() {
-                    Some(i) => {
-                        ui.label(RichText::new(&i.name).color(p.text).strong().size(12.0));
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(format_time(i.playtime_seconds)).monospace().color(p.muted).size(12.0));
-                    }
-                    None => {
-                        ui.label(RichText::new("nothing selected").color(p.muted).size(12.0));
-                    }
-                };
-                if !self.running.is_empty() {
-                    ui.add_space(20.0);
-                    ui.label(RichText::new(&self.console.status).color(p.muted).size(12.0));
-                }
-            });
-            let rect = ui.max_rect();
-            ui.painter().hline(rect.x_range(), rect.min.y + 0.5, Stroke::new(1.0_f32,p.border));
-        });
-
+        let bar = |x: f32, y: f32| egui::Frame::none().fill(p.background).inner_margin(egui::Margin::symmetric(x, y));
+        egui::TopBottomPanel::top("toolbar").frame(bar(10.0, 7.0)).show(ctx, |ui| self.toolbar(ui, &p));
+        egui::TopBottomPanel::bottom("status").frame(bar(12.0, 6.0)).show(ctx, |ui| self.status_bar(ui, &p));
         egui::SidePanel::right("side")
-            .exact_width(210.0)
+            .exact_width(196.0)
             .resizable(false)
-            .frame(egui::Frame::none().fill(p.background).inner_margin(egui::Margin::symmetric(18.0, 14.0)))
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let account = self.accounts.first().map(|a| a.username.clone()).unwrap_or_else(|| "Add an account".into());
-                    if ui.button(RichText::new(account).strong()).clicked() {
-                        self.accounts_open = true;
-                    }
-
-                    section_label(ui, &p, "Instance");
-                    let selected = self.selected_instance();
-                    let id = selected.as_ref().map(|i| i.id.clone()).unwrap_or_default();
-                    let busy = self.running.contains_key(&id);
-                    let label = if !busy {
-                        "Launch"
-                    } else if self.started.contains_key(&id) {
-                        "Running"
-                    } else {
-                        "Starting…"
-                    };
-                    let launch = egui::Button::new(RichText::new(label).color(p.ink).strong().size(15.0))
-                        .fill(p.accent)
-                        .rounding(Rounding::same(8.0))
-                        .min_size(egui::vec2(0.0, 42.0));
-                    if ui.add_enabled(selected.is_some() && !busy, launch).clicked() {
-                        self.launch(&id);
-                    }
-                    let kill = egui::Button::new(RichText::new("Kill").color(p.danger).strong().size(13.0))
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::new(1.0_f32,p.danger))
-                        .rounding(Rounding::same(8.0))
-                        .min_size(egui::vec2(0.0, 36.0));
-                    if ui.add_enabled(self.started.contains_key(&id), kill).clicked() {
-                        self.kill(&id);
-                    }
-                    match &selected {
-                        Some(inst) => self.instance_actions(ui, inst),
-                        None => {
-                            for label in ["Edit", "Change group", "Open folder", "Create desktop shortcut", "Delete"] {
-                                ui.add_enabled(false, egui::Button::new(label));
-                            }
-                        }
-                    }
-
-                    section_label(ui, &p, "General");
-                    if ui.button("New instance").clicked() {
-                        self.open_create();
-                    }
-                    if ui.button("Accounts").clicked() {
-                        self.accounts_open = true;
-                    }
-                    if ui.button("Settings").clicked() {
-                        self.settings_draft = Some(self.settings.clone());
-                    }
-                    if ui.button("Console").clicked() {
-                        self.show_console("log");
-                    }
-                });
-                let rect = ui.max_rect();
-                ui.painter().vline(rect.min.x + 0.5, rect.y_range(), Stroke::new(1.0_f32,p.border));
-            });
-
-        egui::CentralPanel::default().show(ctx, |ui| self.instance_list(ui, &p));
+            .frame(bar(14.0, 14.0))
+            .show(ctx, |ui| self.side_panel(ui, &p));
+        egui::CentralPanel::default().show(ctx, |ui| self.instance_grid(ui, &p));
     }
 
-    fn instance_list(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let query = self.search.trim().to_lowercase();
-        let mut visible: Vec<Instance> = self
-            .instances
-            .iter()
-            .filter(|i| [&i.name, &i.mc_version, &i.loader.label().to_string()].iter().any(|s| s.to_lowercase().contains(&query)))
-            .cloned()
-            .collect();
-        // Groups in order, ungrouped last.
-        visible.sort_by_key(|i| (i.group.is_empty(), i.group.clone(), i.name.to_lowercase()));
+    fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if widgets::tool_button(ui, p, Icon::Add, "Add instance").clicked() {
+                self.open_create();
+            }
+            let folders = widgets::tool_button(ui, p, Icon::Folder, "Folders");
+            let popup = ui.make_persistent_id("folders");
+            if folders.clicked() {
+                ui.memory_mut(|m| m.toggle_popup(popup));
+            }
+            egui::popup_below_widget(ui, popup, &folders, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                ui.set_min_width(170.0);
+                for (label, path) in [
+                    ("Instances", data::instances_dir()),
+                    ("Java runtimes", data::runtimes_dir()),
+                    ("Launcher data", data::launcher_dir()),
+                ] {
+                    if ui.button(label).clicked() {
+                        if let Err(e) = open_folder(path) {
+                            self.alert = Some(format!("Could not open folder: {e}"));
+                        }
+                    }
+                }
+            });
+            if widgets::tool_button(ui, p, Icon::Settings, "Settings").clicked() {
+                self.settings_draft = Some(self.settings.clone());
+            }
+            if widgets::tool_button(ui, p, Icon::Console, "Console").clicked() {
+                self.show_console("log");
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let account = self.accounts.first().map_or("Add an account", |a| a.username.as_str());
+                if widgets::tool_button(ui, p, Icon::Head, account).clicked() {
+                    self.accounts_open = true;
+                }
+                ui.add_space(8.0);
+                let width = (ui.available_width() - 16.0).clamp(0.0, 220.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .hint_text("Search instances")
+                        .margin(egui::Margin::symmetric(8.0, 6.0))
+                        .desired_width(width),
+                );
+            });
+        });
+    }
+
+    /// Selected instance on the left, total playtime on the right.
+    fn status_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let total: u64 = self.instances.iter().map(|i| i.playtime_seconds).sum();
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(format!("Total playtime: {}", widgets::short_time(total))).size(12.0));
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let mut text = match self.selected_instance() {
+                        Some(i) => {
+                            let mut text = format!("Minecraft {} ({})", i.mc_version, i.loader.label());
+                            if i.last_played > 0 {
+                                let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+                                text += &format!(", last played {}", widgets::ago(i.last_played, now));
+                            }
+                            text + &format!(", total played for {}", widgets::short_time(i.playtime_seconds))
+                        }
+                        None => "No instance selected".into(),
+                    };
+                    if !self.running.is_empty() {
+                        text = format!("{}. {text}", self.console.status);
+                    }
+                    ui.add(egui::Label::new(RichText::new(text).color(p.muted).size(12.0)).truncate());
+                });
+            });
+        });
+    }
+
+    /// Large icon and actions for the selected instance.
+    fn side_panel(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let selected = self.selected_instance();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                let (icon, _) = ui.allocate_exact_size(egui::vec2(72.0, 72.0), Sense::hover());
+                if selected.is_some() {
+                    widgets::block_icon(ui.painter(), icon);
+                } else {
+                    ui.painter().rect_stroke(icon, Rounding::same(6.0), Stroke::new(1.0_f32, p.border));
+                }
+                ui.add_space(4.0);
+                match &selected {
+                    Some(i) => ui.label(RichText::new(&i.name).strong().size(14.0)),
+                    None => ui.label(RichText::new("Select an instance").color(p.muted).size(13.0)),
+                };
+            });
+            ui.add_space(6.0);
+            ui.separator();
+            ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
+                // Disabled buttons vanish on true black, so only usable actions are shown.
+                let Some(inst) = &selected else { return };
+                if !self.running.contains_key(&inst.id) {
+                    let launch = egui::Button::new(RichText::new("▶  Launch").color(p.ink).strong().size(14.0))
+                        .fill(p.accent)
+                        .min_size(egui::vec2(0.0, 36.0));
+                    if ui.add(launch).clicked() {
+                        self.launch(&inst.id);
+                    }
+                } else if self.started.contains_key(&inst.id) {
+                    ui.label(RichText::new("Running").color(p.accent).strong());
+                    if ui.button(RichText::new("Kill").color(p.danger)).clicked() {
+                        self.kill(&inst.id);
+                    }
+                } else {
+                    ui.label(RichText::new("Starting…").color(p.accent).strong());
+                }
+                ui.separator();
+                self.instance_actions(ui, inst);
+            });
+        });
+    }
+
+    fn instance_grid(&mut self, ui: &mut egui::Ui, p: &Palette) {
         if self.instances.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space(80.0);
@@ -474,7 +475,7 @@ impl App {
                 ui.add_space(6.0);
                 ui.label(RichText::new("Create one to download Minecraft and start playing.").color(p.muted).size(13.0));
                 ui.add_space(16.0);
-                let button = egui::Button::new(RichText::new("New instance").color(p.ink).strong())
+                let button = egui::Button::new(RichText::new("Add instance").color(p.ink).strong())
                     .fill(p.accent)
                     .rounding(Rounding::same(8.0));
                 if ui.add(button).clicked() {
@@ -483,72 +484,69 @@ impl App {
             });
             return;
         }
+        let query = self.search.trim().to_lowercase();
+        let mut visible: Vec<Instance> = self
+            .instances
+            .iter()
+            .filter(|i| [&i.name, &i.mc_version, &i.loader.label().to_string()].iter().any(|s| s.to_lowercase().contains(&query)))
+            .cloned()
+            .collect();
+        if visible.is_empty() {
+            ui.label(RichText::new("No instances match your search.").color(p.muted));
+            return;
+        }
+        // Groups in order, ungrouped last.
+        visible.sort_by_key(|i| (i.group.is_empty(), i.group.to_lowercase(), i.group.clone(), widgets::natural_key(&i.name)));
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            let mut group = String::new();
-            for inst in &visible {
-                if inst.group != group {
-                    group = inst.group.clone();
-                    let name = if group.is_empty() { "Ungrouped" } else { group.as_str() };
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        mark(ui, egui::vec2(10.0, 2.0), p.accent);
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(name).color(p.muted).strong().size(11.0));
-                    });
-                    ui.add_space(4.0);
+            for members in visible.chunk_by(|a, b| a.group == b.group) {
+                let group = &members[0].group;
+                let name = if group.is_empty() { "Ungrouped" } else { group.as_str() };
+                // A search always shows its matches, even inside folded groups.
+                let open = !query.is_empty() || !self.collapsed.contains(group);
+                if widgets::group_header(ui, p, name, open).clicked() && !self.collapsed.remove(group) {
+                    self.collapsed.insert(group.clone());
                 }
-                let selected = self.selected.as_deref() == Some(&inst.id);
-                let fill = if selected { p.accent.gamma_multiply(0.10) } else { Color32::TRANSPARENT };
-                let frame = egui::Frame::none()
-                    .fill(fill)
-                    .rounding(Rounding::same(6.0))
-                    .inner_margin(egui::Margin::symmetric(14.0, 10.0));
-                let response = frame
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.add(egui::Label::new(RichText::new(&inst.name).color(p.text).strong().size(14.0)).selectable(false));
-                        ui.horizontal(|ui| {
-                            ui.add(egui::Label::new(RichText::new(&inst.mc_version).color(p.muted).size(12.0)).selectable(false));
-                            ui.add_space(10.0);
-                            ui.add(egui::Label::new(RichText::new(inst.loader.label()).color(p.muted).size(12.0)).selectable(false));
-                            ui.add_space(10.0);
-                            ui.add(egui::Label::new(RichText::new(format_time(inst.playtime_seconds)).monospace().color(p.muted).size(11.0)).selectable(false));
-                            if self.running.contains_key(&inst.id) {
-                                let badge = if self.started.contains_key(&inst.id) { "Running" } else { "Starting" };
-                                ui.add_space(10.0);
-                                mark(ui, egui::vec2(6.0, 6.0), p.accent);
-                                ui.add_space(5.0);
-                                ui.label(RichText::new(badge).color(p.accent).small().strong());
-                            }
-                        });
-                    })
-                    .response
-                    .interact(Sense::click());
-                if selected {
-                    let rail = egui::Rect::from_min_size(response.rect.min, egui::vec2(3.0, response.rect.height()));
-                    ui.painter().rect_filled(rail, Rounding::same(2.0), p.accent);
+                if !open {
+                    continue;
                 }
-                ui.painter().hline(response.rect.x_range(), response.rect.max.y + 0.5, Stroke::new(1.0_f32,p.border));
-                if response.clicked() || response.secondary_clicked() {
-                    self.selected = Some(inst.id.clone());
-                }
-                if response.double_clicked() {
-                    self.launch(&inst.id);
-                }
-                response.context_menu(|ui| {
-                    let busy = self.running.contains_key(&inst.id);
-                    if !busy && ui.button("Launch").clicked() {
-                        self.launch(&inst.id);
-                        ui.close_menu();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    for inst in members {
+                        self.instance_tile(ui, p, inst);
                     }
-                    if busy && ui.button("Kill").clicked() {
-                        self.kill(&inst.id);
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    self.instance_actions(ui, inst);
                 });
+                ui.add_space(8.0);
             }
+        });
+    }
+
+    fn instance_tile(&mut self, ui: &mut egui::Ui, p: &Palette, inst: &Instance) {
+        let selected = self.selected.as_deref() == Some(&inst.id);
+        let running = self.running.contains_key(&inst.id);
+        let response = widgets::tile(ui, p, &inst.name, selected, running).on_hover_text(format!(
+            "{}\n{} {}\nPlayed {}",
+            inst.name,
+            inst.mc_version,
+            inst.loader.label(),
+            widgets::short_time(inst.playtime_seconds)
+        ));
+        if response.clicked() || response.secondary_clicked() {
+            self.selected = Some(inst.id.clone());
+        }
+        if response.double_clicked() {
+            self.launch(&inst.id);
+        }
+        response.context_menu(|ui| {
+            if !running && ui.button("Launch").clicked() {
+                self.launch(&inst.id);
+                ui.close_menu();
+            }
+            if running && ui.button("Kill").clicked() {
+                self.kill(&inst.id);
+                ui.close_menu();
+            }
+            ui.separator();
+            self.instance_actions(ui, inst);
         });
     }
 

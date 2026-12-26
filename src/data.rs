@@ -255,10 +255,6 @@ pub fn load_instances() -> Vec<Instance> {
     out
 }
 
-pub fn format_time(seconds: u64) -> String {
-    format!("{}h {:02}m {:02}s", seconds / 3600, seconds % 3600 / 60, seconds % 60)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
