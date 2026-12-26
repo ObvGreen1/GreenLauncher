@@ -3,6 +3,7 @@
 use crate::data::{self, Account, Instance, Loader, ProxyType, Settings};
 use crate::game::{self, VersionEntry};
 use crate::launch::{self, ChildSlot, Event};
+use crate::location;
 use crate::modrinth::{self, Hit, Kind};
 use crate::theme::{self, Palette};
 use crate::net;
@@ -27,6 +28,8 @@ type Job = Box<dyn FnOnce(&mut App) + Send>;
 
 struct CreateDialog {
     name: String,
+    /// True once the user has typed a custom name, so version picks stop overwriting it.
+    name_edited: bool,
     group: String,
     search: String,
     types: [bool; 5],
@@ -58,6 +61,12 @@ struct EditDialog {
     file: Option<PathBuf>,
     status: String,
     busy: bool,
+}
+
+/// Confirmation shown before changing the data folder.
+struct LocationConfirm {
+    /// `None` means the default folder.
+    target: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -93,6 +102,9 @@ pub struct App {
     settings_draft: Option<Settings>,
     group_draft: Option<(String, String)>,
     confirm_delete: Option<String>,
+    location_confirm: Option<LocationConfirm>,
+    location_busy: bool,
+    location_error: Option<String>,
     alert: Option<String>,
     first_frame: bool,
     auto_launch: Option<String>,
@@ -147,6 +159,9 @@ impl App {
             settings_draft: None,
             group_draft: None,
             confirm_delete: None,
+            location_confirm: None,
+            location_busy: false,
+            location_error: location::location_error(),
             alert: None,
             first_frame: true,
             auto_launch,
@@ -161,6 +176,99 @@ impl App {
             let _ = tx.send(work());
             ctx.request_repaint();
         });
+    }
+
+    /// True while a game, download, install or data-folder move is in progress.
+    fn is_busy(&self) -> bool {
+        !self.running.is_empty()
+            || self.create.as_ref().is_some_and(|d| d.busy)
+            || self.edit.as_ref().is_some_and(|d| d.busy)
+            || self.location_busy
+    }
+
+    /// Re-reads everything from the current data folder after a location change.
+    fn reload_all(&mut self, ctx: &egui::Context) {
+        self.settings = data::load_settings();
+        self.accounts = data::load_accounts();
+        reload(&mut self.instances);
+        self.selected = None;
+        self.console.text.clear();
+        net::configure(&self.settings.proxy);
+        theme::apply(ctx, &self.settings.theme);
+        self.settings_draft = Some(self.settings.clone());
+    }
+
+    fn location_ready(&mut self, ctx: &egui::Context) {
+        self.location_error = None;
+        data::ensure_dirs();
+        data::migrate_instance_folders();
+        self.reload_all(ctx);
+    }
+
+    /// Starts a validated data-folder change on a worker thread.
+    fn begin_location_change(&mut self, target: Option<PathBuf>, move_existing: bool) {
+        let from = data::launcher_dir();
+        let to = target.clone().unwrap_or_else(location::default_dir);
+        if let Err(e) = location::validate_target(&from, &to, move_existing, self.is_busy()) {
+            self.alert = Some(e);
+            return;
+        }
+        self.location_confirm = None;
+        self.location_busy = true;
+        let ctx = self.ctx.clone();
+        self.spawn(move || {
+            let result = location::change_location(target, move_existing, false);
+            Box::new(move |app: &mut App| {
+                app.location_busy = false;
+                match result {
+                    Ok(leftovers) => {
+                        app.reload_all(&ctx);
+                        let mut msg = format!("Data folder is now {}.", data::launcher_dir().display());
+                        if !leftovers.is_empty() {
+                            msg.push_str(&format!(
+                                " Could not remove old {}; your new data is safe and the old items were left behind.",
+                                leftovers.join(", ")
+                            ));
+                        }
+                        app.alert = Some(msg);
+                    }
+                    Err(e) => app.alert = Some(format!("Could not change data folder: {e}")),
+                }
+            })
+        });
+    }
+
+    /// Blocking screen shown when the saved custom folder cannot be used.
+    fn recovery_dialog(&mut self, ctx: &egui::Context) {
+        let Some(error) = self.location_error.clone() else { return };
+        let (mut retry, mut choose, mut use_default) = (false, false, false);
+        modal("Data folder unavailable", [520.0, 240.0]).order(egui::Order::Foreground).show(ctx, |ui| {
+            ui.label(RichText::new(error).color(theme::palette(&self.settings.theme).danger));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                retry = ui.button("Retry").clicked();
+                choose = ui.button("Choose another folder...").clicked();
+                use_default = ui.button("Use default folder").clicked();
+            });
+        });
+        if retry {
+            match location::recheck() {
+                Ok(()) => self.location_ready(ctx),
+                Err(e) => self.location_error = Some(e),
+            }
+        } else if choose {
+            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                match location::recover_to(&dir) {
+                    Ok(()) => self.location_ready(ctx),
+                    Err(e) => self.location_error = Some(format!("{e}\n\nTry another folder or use the default.")),
+                }
+            }
+        } else if use_default {
+            match location::use_default() {
+                Ok(()) => self.location_ready(ctx),
+                Err(e) => self.location_error = Some(e),
+            }
+        }
     }
 
     fn instance(&self, id: &str) -> Option<&Instance> {
@@ -263,7 +371,8 @@ impl App {
 
     fn open_create(&mut self) {
         self.create = Some(CreateDialog {
-            name: "My Instance".into(),
+            name: String::new(),
+            name_edited: false,
             group: String::new(),
             search: String::new(),
             types: [true, false, false, false, false],
@@ -558,7 +667,9 @@ impl App {
             ui.add_enabled_ui(!d.busy, |ui| {
                 egui::Grid::new("create").num_columns(2).show(ui, |ui| {
                     ui.label("Name:");
-                    ui.text_edit_singleline(&mut d.name);
+                    if ui.text_edit_singleline(&mut d.name).changed() {
+                        d.name_edited = true;
+                    }
                     ui.end_row();
                     ui.label("Group/category:");
                     ui.text_edit_singleline(&mut d.group);
@@ -584,6 +695,9 @@ impl App {
                         let kind = TYPES.iter().find(|t| t.1 == v.kind).map_or(v.kind.as_str(), |t| t.0);
                         if ui.selectable_label(picked.as_deref() == Some(&v.id), format!("{}  [{kind}]", v.id)).clicked() {
                             picked = Some(v.id.clone());
+                            if !d.name_edited {
+                                d.name = v.id.clone();
+                            }
                         }
                     }
                 });
@@ -614,41 +728,48 @@ impl App {
                 inst.mc_version = version.clone();
                 inst.version_id = version;
                 inst.loader = d.loader;
-                d.busy = true;
-                d.status = "Downloading...".into();
-                let (settings, progress, ctx) = (self.settings.clone(), d.progress.clone(), ctx.clone());
-                self.spawn(move || {
-                    let report = move |p: f32| {
-                        *progress.lock().unwrap() = p;
-                        ctx.request_repaint();
-                    };
-                    let result = (|| -> Result<(), String> {
-                        match inst.loader {
-                            Loader::None => game::ensure_vanilla(&inst, &report)?,
-                            Loader::Fabric => inst.version_id = game::install_fabric(&inst, "", &report)?,
-                            Loader::Forge => inst.version_id = game::install_forge(&inst, &settings, "", &report)?,
-                        }
-                        inst.save().map_err(|e| e.to_string())
-                    })();
-                    if result.is_err() {
-                        let _ = inst.delete();
-                    }
-                    Box::new(move |app: &mut App| {
-                        reload(&mut app.instances);
-                        match result {
-                            Ok(()) => {
-                                app.selected = Some(inst.id);
-                                app.create = None;
-                            }
-                            Err(e) => {
-                                if let Some(d) = app.create.as_mut() {
-                                    d.busy = false;
-                                    d.status = format!("Failed: {e}");
+                match inst.allocate_dir() {
+                    Ok(()) => {
+                        d.busy = true;
+                        d.status = "Downloading...".into();
+                        let (settings, progress, ctx) = (self.settings.clone(), d.progress.clone(), ctx.clone());
+                        self.spawn(move || {
+                            let report = move |p: f32| {
+                                *progress.lock().unwrap() = p;
+                                ctx.request_repaint();
+                            };
+                            let result = (|| -> Result<(), String> {
+                                match inst.loader {
+                                    Loader::None => game::ensure_vanilla(&inst, &report)?,
+                                    Loader::Fabric => inst.version_id = game::install_fabric(&inst, "", &report)?,
+                                    Loader::Forge => inst.version_id = game::install_forge(&inst, &settings, "", &report)?,
                                 }
+                                inst.save().map_err(|e| e.to_string())
+                            })();
+                            if result.is_err() {
+                                // instance.json was never saved; delete() would refuse.
+                                // Remove only the folder just allocated for this attempt.
+                                let _ = inst.remove_allocated_dir();
                             }
-                        }
-                    })
-                });
+                            Box::new(move |app: &mut App| {
+                                reload(&mut app.instances);
+                                match result {
+                                    Ok(()) => {
+                                        app.selected = Some(inst.id);
+                                        app.create = None;
+                                    }
+                                    Err(e) => {
+                                        if let Some(d) = app.create.as_mut() {
+                                            d.busy = false;
+                                            d.status = format!("Failed: {e}");
+                                        }
+                                    }
+                                }
+                            })
+                        });
+                    }
+                    Err(e) => d.status = format!("Failed to create instance folder: {e}"),
+                }
             } else {
                 d.status = "Pick a version first.".into();
             }
@@ -916,8 +1037,48 @@ impl App {
         let Some(mut s) = self.settings_draft.take() else { return };
         let mut open = true;
         let (mut save, mut cancel) = (false, false);
-        modal("Settings", [520.0, 420.0]).open(&mut open).show(ctx, |ui| {
+        modal("Settings", [560.0, 500.0]).open(&mut open).show(ctx, |ui| {
             let p = theme::palette(&s.theme);
+            ui.heading("Data folder");
+            ui.label(RichText::new(data::launcher_dir().display().to_string()).monospace().small());
+            let env = location::env_override();
+            let custom = location::is_custom();
+            let can_change = !env && !self.is_busy();
+            ui.horizontal(|ui| {
+                if ui.add_enabled(can_change, egui::Button::new("Change...")).clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        if let Err(e) = location::validate_target(&data::launcher_dir(), &dir, false, self.is_busy()) {
+                            self.alert = Some(e);
+                        } else {
+                            self.location_confirm = Some(LocationConfirm { target: Some(dir) });
+                        }
+                    }
+                }
+                if ui.add_enabled(can_change && custom, egui::Button::new("Reset to default")).clicked() {
+                    if let Err(e) = location::validate_target(&data::launcher_dir(), &location::default_dir(), false, self.is_busy()) {
+                        self.alert = Some(e);
+                    } else {
+                        self.location_confirm = Some(LocationConfirm { target: None });
+                    }
+                }
+                if ui.button("Open").clicked() {
+                    if let Err(e) = open_folder(data::launcher_dir()) {
+                        self.alert = Some(format!("Could not open folder: {e}"));
+                    }
+                }
+            });
+            if env {
+                ui.label(RichText::new("Overridden by GREENLAUNCHER_DIR; unset it to change folders.").color(p.muted).small());
+            } else {
+                ui.label(RichText::new("Remembered in location.json in the default folder.").color(p.muted).small());
+            }
+            if self.location_busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Moving data...");
+                });
+            }
+            ui.separator();
             ui.heading("General");
             ui.horizontal(|ui| {
                 ui.label("Appearance:");
@@ -980,6 +1141,40 @@ impl App {
             }
         } else if open && !cancel {
             self.settings_draft = Some(s);
+        }
+    }
+
+    fn location_dialog(&mut self, ctx: &egui::Context) {
+        if self.location_busy {
+            return;
+        }
+        let Some(confirm) = self.location_confirm.take() else { return };
+        let to = confirm.target.clone().unwrap_or_else(location::default_dir);
+        let conflicts = location::has_conflicts(&to);
+        let (mut move_data, mut just_switch, mut cancel) = (false, false, false);
+        modal("Change data folder", [480.0, 190.0]).order(egui::Order::Foreground).show(ctx, |ui| {
+            let p = theme::palette(&self.settings.theme);
+            ui.label("New data folder:");
+            ui.label(RichText::new(to.display().to_string()).monospace().small());
+            ui.add_space(4.0);
+            if conflicts {
+                ui.label("This folder already contains launcher data. Switch to use it as-is, or pick another folder to move into.");
+            } else {
+                ui.label("Move existing instances, runtimes, accounts, settings and logs there?");
+            }
+            ui.horizontal(|ui| {
+                move_data = ui.add_enabled(!conflicts, egui::Button::new("Move existing data")).clicked();
+                just_switch = ui.button("Just switch").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+            ui.label(RichText::new("Unrelated files in the new folder are never deleted.").small().color(p.muted));
+        });
+        if move_data {
+            self.begin_location_change(confirm.target, true);
+        } else if just_switch {
+            self.begin_location_change(confirm.target, false);
+        } else if !cancel {
+            self.location_confirm = Some(confirm);
         }
     }
 
@@ -1119,7 +1314,7 @@ fn log_view(ui: &mut egui::Ui, text: &str, height: f32, p: &Palette) {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.first_frame {
+        if self.first_frame && self.location_error.is_none() {
             self.first_frame = false;
             if let Some(id) = self.auto_launch.take() {
                 if self.instance(&id).is_some() && !self.accounts.is_empty() {
@@ -1135,9 +1330,26 @@ impl eframe::App for App {
         }
         self.handle_events();
 
+        if self.location_error.is_some() {
+            self.recovery_dialog(ctx);
+            return;
+        }
+        if self.location_busy {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            modal("Data folder", [400.0, 110.0]).order(egui::Order::Foreground).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Moving launcher data...");
+                });
+            });
+            ctx.request_repaint();
+            return;
+        }
+
         // Enter launches and Delete removes, unless a text field or dialog has the focus.
         let dialog = self.create.is_some() || self.edit.is_some() || self.accounts_open || self.settings_draft.is_some()
-            || self.group_draft.is_some() || self.confirm_delete.is_some() || self.alert.is_some();
+            || self.group_draft.is_some() || self.confirm_delete.is_some() || self.location_confirm.is_some()
+            || self.alert.is_some();
         if !dialog && !ctx.wants_keyboard_input() {
             if let Some(id) = self.selected.clone() {
                 if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -1155,6 +1367,7 @@ impl eframe::App for App {
         self.accounts_dialog(ctx);
         self.settings_dialog(ctx);
         self.small_dialogs(ctx);
+        self.location_dialog(ctx);
         self.console_window(ctx);
         // Picks up playtime saved by running games.
         if !self.running.is_empty() {

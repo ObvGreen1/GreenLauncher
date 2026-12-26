@@ -3,6 +3,7 @@
 mod data;
 mod game;
 mod launch;
+mod location;
 mod modrinth;
 mod net;
 mod theme;
@@ -10,8 +11,16 @@ mod ui;
 mod widgets;
 
 fn main() -> eframe::Result {
-    data::ensure_dirs();
-    net::configure(&data::load_settings().proxy);
+    if let Err(e) = location::init() {
+        eprintln!("GreenLauncher: {e}");
+    }
+    // When the saved custom folder is unavailable, do not create any data folders
+    // elsewhere; the UI shows a recovery dialog first.
+    if location::location_error().is_none() {
+        data::ensure_dirs();
+        data::migrate_instance_folders();
+        net::configure(&data::load_settings().proxy);
+    }
 
     // --launch <id> is used by desktop shortcuts.
     let args: Vec<String> = std::env::args().collect();

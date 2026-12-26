@@ -1,22 +1,13 @@
 //! Launcher folders, settings, accounts and instances. JSON layout matches the Java launcher.
 
+pub use crate::location::launcher_dir;
+use crate::location::{is_same, rewrite_tree};
 use md5::{Digest, Md5};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-
-pub fn launcher_dir() -> PathBuf {
-    // GREENLAUNCHER_DIR lets tests and portable setups use another data folder.
-    if let Some(dir) = std::env::var_os("GREENLAUNCHER_DIR") {
-        return PathBuf::from(dir);
-    }
-    let base = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("GreenLauncher")
-}
 
 pub fn instances_dir() -> PathBuf {
     launcher_dir().join("instances")
@@ -187,6 +178,105 @@ impl Loader {
     }
 }
 
+/// Maximum number of characters in an instance folder name (leaves room for suffixes).
+pub const MAX_FOLDER_NAME: usize = 100;
+
+fn is_reserved_device(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return true;
+    }
+    if let Some(rest) = upper.strip_prefix("COM").or_else(|| upper.strip_prefix("LPT")) {
+        return matches!(rest, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³");
+    }
+    false
+}
+
+/// Turns an instance name into a safe single Windows folder name.
+/// `;` and `!` are also replaced because they break Java classpaths.
+pub fn sanitize_folder_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.trim().chars() {
+        let bad = matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | ';' | '!')
+            || (c as u32) < 0x20
+            || c == '\u{7f}';
+        out.push(if bad { '_' } else { c });
+    }
+    let out: String = out.trim_matches(|c| c == '.' || c == ' ').chars().take(MAX_FOLDER_NAME).collect();
+    let mut out = out.trim_end_matches(|c| c == '.' || c == ' ').to_string();
+    if out.is_empty() {
+        return "Instance".into();
+    }
+    // Windows device names are reserved even with an extension (CON.txt, NUL.foo).
+    if is_reserved_device(out.split('.').next().unwrap_or("")) {
+        if out.chars().count() >= MAX_FOLDER_NAME {
+            out.pop();
+            out = out.trim_end_matches(|c| c == '.' || c == ' ').to_string();
+        }
+        out.insert(0, '_');
+    }
+    out
+}
+
+/// Picks a folder name that does not collide (case-insensitively) with an existing folder.
+pub fn unique_folder_name(instances: &Path, name: &str) -> String {
+    let base = sanitize_folder_name(name);
+    let entries: Vec<String> = fs::read_dir(instances)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .collect();
+    let existing: HashSet<String> = entries.iter().map(|s| s.to_lowercase()).collect();
+    if !existing.contains(&base.to_lowercase()) {
+        return base;
+    }
+    // Reuse the casing of the existing folder when adding a numeric suffix.
+    let base = entries.iter().find(|e| e.to_lowercase() == base.to_lowercase()).cloned().unwrap_or(base);
+    for n in 2..=9999 {
+        let candidate = format!("{base} ({n})");
+        if !existing.contains(&candidate.to_lowercase()) {
+            return candidate;
+        }
+    }
+    format!("{base} ({})", uuid::Uuid::new_v4().simple())
+}
+
+/// Reserves a fresh folder with `create_dir` (never merging into an existing one).
+pub fn allocate_instance_dir(instances: &Path, name: &str) -> io::Result<PathBuf> {
+    fs::create_dir_all(instances)?;
+    let entries: Vec<String> = fs::read_dir(instances)?
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .collect();
+    let existing: HashSet<String> = entries.iter().map(|s| s.to_lowercase()).collect();
+    let base = sanitize_folder_name(name);
+    let base = if existing.contains(&base.to_lowercase()) {
+        entries.iter().find(|e| e.to_lowercase() == base.to_lowercase()).cloned().unwrap_or(base)
+    } else {
+        base
+    };
+
+    let mut candidates: Vec<String> = Vec::new();
+    if !existing.contains(&base.to_lowercase()) {
+        candidates.push(base.clone());
+    }
+    for n in 2..=9999 {
+        candidates.push(format!("{base} ({n})"));
+    }
+    for candidate in candidates {
+        let dir = instances.join(candidate);
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let dir = instances.join(format!("{base} ({})", uuid::Uuid::new_v4().simple()));
+    fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Instance {
@@ -200,15 +290,55 @@ pub struct Instance {
     pub java_path_override: String,
     pub playtime_seconds: u64,
     pub last_played: u64,
+    /// Where this instance was loaded from; not stored in instance.json.
+    #[serde(skip)]
+    pub path: PathBuf,
 }
 
 impl Instance {
     pub fn new() -> Self {
         Self { id: uuid::Uuid::new_v4().to_string(), name: "New Instance".into(), ..Default::default() }
     }
+
+    /// Resolves the folder from where the instance was loaded, never from its id.
     pub fn dir(&self) -> PathBuf {
-        instances_dir().join(&self.id)
+        if !self.path.as_os_str().is_empty() {
+            return self.path.clone();
+        }
+        let instances = instances_dir();
+        instances.join(unique_folder_name(&instances, &self.name))
     }
+
+    /// Reserves a fresh folder for a new instance before saving or downloading.
+    pub fn allocate_dir(&mut self) -> io::Result<()> {
+        self.path = allocate_instance_dir(&instances_dir(), &self.name)?;
+        Ok(())
+    }
+
+    /// Removes the folder just allocated for a failed create (no instance.json exists yet).
+    /// Refuses to touch anything outside this instance's own freshly allocated folder.
+    pub fn remove_allocated_dir(&self) -> io::Result<()> {
+        self.remove_allocated_from(&instances_dir())
+    }
+
+    pub(crate) fn remove_allocated_from(&self, instances: &Path) -> io::Result<()> {
+        let allocated_name = self.path.file_name().and_then(|n| n.to_str());
+        let base = sanitize_folder_name(&self.name);
+        let name_matches = allocated_name.is_some_and(|n| {
+            n.strip_prefix(&base).is_some_and(|rest| rest.is_empty() || rest.starts_with(" ("))
+        });
+        if self.path.as_os_str().is_empty()
+            || !self.path.parent().is_some_and(|p| is_same(p, instances))
+            || !name_matches
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "no allocated instance folder"));
+        }
+        match fs::remove_dir_all(&self.path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     pub fn minecraft_dir(&self) -> PathBuf {
         self.dir().join("minecraft")
     }
@@ -232,32 +362,104 @@ impl Instance {
         write_json(&self.dir().join("instance.json"), self)
     }
 
+    /// Only ever deletes this instance's own folder, verified by its instance.json id.
     pub fn delete(&self) -> io::Result<()> {
-        // An empty id would point at the whole instances folder.
+        self.delete_from(&instances_dir())
+    }
+
+    pub(crate) fn delete_from(&self, instances: &Path) -> io::Result<()> {
         if self.id.is_empty() || self.id.contains(['/', '\\']) || self.id.contains("..") {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid instance id"));
         }
-        match fs::remove_dir_all(self.dir()) {
+        let dir = self.dir();
+        let belongs = dir.parent().is_some_and(|p| is_same(p, instances))
+            && dir.file_name().is_some()
+            && read_json::<Instance>(&dir.join("instance.json")).is_some_and(|i| i.id == self.id);
+        if !belongs {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "instance folder does not belong to this instance"));
+        }
+        match fs::remove_dir_all(dir) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         }
     }
 }
 
-pub fn load_instances() -> Vec<Instance> {
-    let Ok(entries) = fs::read_dir(instances_dir()) else { return Vec::new() };
+pub fn load_instances_in(instances: &Path) -> Vec<Instance> {
+    let Ok(entries) = fs::read_dir(instances) else { return Vec::new() };
     let mut out: Vec<Instance> = entries
         .flatten()
-        .filter_map(|e| read_json::<Instance>(&e.path().join("instance.json")))
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| {
+            let mut inst = read_json::<Instance>(&e.path().join("instance.json"))?;
+            inst.path = e.path();
+            Some(inst)
+        })
         .filter(|i| !i.id.is_empty())
         .collect();
     out.sort_by_key(|i| i.name.to_lowercase());
     out
 }
 
+pub fn load_instances() -> Vec<Instance> {
+    load_instances_in(&instances_dir())
+}
+
+/// Renames old UUID-named instance folders to their sanitized instance names.
+/// Non-UUID folders are never touched, so running this twice changes nothing and
+/// a folder that cannot be renamed (e.g. in use) keeps working under its old name.
+pub fn migrate_uuid_folders(instances: &Path) {
+    let Ok(entries) = fs::read_dir(instances) else { return };
+    let paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    for path in paths {
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if uuid::Uuid::parse_str(name).is_err() {
+            continue;
+        }
+        let Some(inst) = read_json::<Instance>(&path.join("instance.json")) else { continue };
+        let target_name = unique_folder_name(instances, &inst.name);
+        if name.eq_ignore_ascii_case(&target_name) {
+            continue;
+        }
+        let target = instances.join(target_name);
+        if fs::rename(&path, &target).is_ok() {
+            let _ = rewrite_tree(&target, &path, &target);
+        }
+    }
+}
+
+pub fn migrate_instance_folders() {
+    migrate_uuid_folders(&instances_dir());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Temp(PathBuf);
+    fn temp(name: &str) -> Temp {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("greenlauncher-data-{name}-{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        Temp(dir)
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_instance(dir: &Path, name: &str) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let inst = Instance { id: id.clone(), name: name.into(), ..Default::default() };
+        fs::create_dir_all(dir).unwrap();
+        write_json(&dir.join("instance.json"), &inst).unwrap();
+        id
+    }
 
     #[test]
     fn offline_uuid_matches_java() {
@@ -279,5 +481,135 @@ mod tests {
         assert_eq!((i.mc_version.as_str(), i.loader, i.playtime_seconds), ("1.20.1", Loader::Fabric, 5));
         let s: Settings = serde_json::from_str(r#"{"memoryMB":2048,"proxy":{"type":"SOCKS5","port":9}}"#).unwrap();
         assert_eq!((s.memory_mb, s.proxy.kind, s.proxy.port), (2048, ProxyType::Socks5, 9));
+    }
+
+    #[test]
+    fn sanitizes_windows_folder_names() {
+        assert_eq!(sanitize_folder_name("26.3"), "26.3");
+        assert_eq!(sanitize_folder_name("A<B>:C\"D/E\\F|G?H*I;J!K"), "A_B__C_D_E_F_G_H_I_J_K");
+        assert_eq!(sanitize_folder_name("  My Instance.  "), "My Instance");
+        assert_eq!(sanitize_folder_name("..."), "Instance");
+        assert_eq!(sanitize_folder_name(""), "Instance");
+        assert_eq!(sanitize_folder_name("CON"), "_CON");
+        assert_eq!(sanitize_folder_name("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_folder_name("com1"), "_com1");
+        assert_eq!(sanitize_folder_name("LPT9"), "_LPT9");
+        assert_eq!(sanitize_folder_name("COM¹"), "_COM¹");
+        assert_eq!(sanitize_folder_name("ordinary"), "ordinary");
+        assert!(sanitize_folder_name(&"x".repeat(500)).chars().count() <= MAX_FOLDER_NAME);
+        assert_eq!(sanitize_folder_name(&format!("{}.", "a".repeat(MAX_FOLDER_NAME + 3))).len(), MAX_FOLDER_NAME);
+        assert!(!sanitize_folder_name("a\0b\nc").contains(['\0', '\n']));
+    }
+
+    #[test]
+    fn avoids_case_insensitive_duplicates() {
+        let t = temp("duplicates");
+        let dir = &t.0;
+        assert_eq!(unique_folder_name(dir, "My Instance"), "My Instance");
+        fs::create_dir_all(dir.join("My Instance")).unwrap();
+        assert_eq!(unique_folder_name(dir, "my instance"), "My Instance (2)");
+        fs::create_dir_all(dir.join("MY INSTANCE (2)")).unwrap();
+        assert_eq!(unique_folder_name(dir, "My Instance"), "My Instance (3)");
+        let dir2 = allocate_instance_dir(dir, "My Instance").unwrap();
+        assert_eq!(dir2.file_name().unwrap(), "My Instance (3)");
+    }
+
+    #[test]
+    fn migrates_uuid_folders_idempotently() {
+        let t = temp("migrate");
+        let dir = &t.0;
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let old = dir.join(&uuid);
+        let id = write_instance(&old, "Survival: 1.21!");
+        fs::create_dir_all(old.join("minecraft")).unwrap();
+        fs::write(old.join("minecraft/launcher_profiles.json"),
+            format!(r#"{{"gameDir":"{}"}}"#, old.join("minecraft").to_string_lossy().replace('\\', "\\\\"))).unwrap();
+
+        migrate_uuid_folders(dir);
+
+        let expected = dir.join("Survival_ 1.21_");
+        assert!(expected.is_dir());
+        assert!(!old.exists());
+        let loaded = load_instances_in(dir);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, id);
+        assert_eq!(loaded[0].dir(), expected);
+        let profiles = fs::read_to_string(expected.join("minecraft/launcher_profiles.json")).unwrap();
+        assert!(profiles.contains(&expected.join("minecraft").to_string_lossy().replace('\\', "\\\\")));
+
+        // Second run changes nothing.
+        migrate_uuid_folders(dir);
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+        assert!(expected.is_dir());
+    }
+
+    #[test]
+    fn duplicate_names_stay_separate_on_migration() {
+        let t = temp("migrate-dup");
+        let dir = &t.0;
+        let id1 = write_instance(&dir.join(uuid::Uuid::new_v4().to_string()), "Same");
+        let id2 = write_instance(&dir.join(uuid::Uuid::new_v4().to_string()), "same");
+        migrate_uuid_folders(dir);
+        let loaded = load_instances_in(dir);
+        assert_eq!(loaded.len(), 2);
+        let mut names: Vec<String> = loaded.iter().map(|i| i.dir().file_name().unwrap().to_string_lossy().to_lowercase()).collect();
+        names.sort();
+        assert_eq!(names, ["same", "same (2)"]);
+        assert!(loaded.iter().any(|i| i.id == id1));
+        assert!(loaded.iter().any(|i| i.id == id2));
+        migrate_uuid_folders(dir);
+        assert_eq!(load_instances_in(dir).len(), 2);
+    }
+
+    #[test]
+    fn delete_only_removes_its_own_folder() {
+        let t = temp("delete");
+        let dir = &t.0;
+        let folder = allocate_instance_dir(dir, "My Instance").unwrap();
+        let id = write_instance(&folder, "My Instance");
+        fs::write(dir.join("unrelated.txt"), b"keep").unwrap();
+        fs::create_dir_all(dir.join("Other Instance")).unwrap();
+
+        let loaded = load_instances_in(dir).into_iter().find(|i| i.id == id).unwrap();
+        loaded.delete_from(dir).unwrap();
+        assert!(!folder.exists());
+        assert!(dir.join("Other Instance").is_dir());
+        assert!(dir.join("unrelated.txt").is_file());
+
+        // A forged path pointing at another instance's folder is refused.
+        let mut forged = loaded.clone();
+        forged.path = dir.join("Other Instance");
+        assert!(forged.delete_from(dir).is_err());
+        assert!(dir.join("Other Instance").is_dir());
+        // An empty path never deletes a folder guessed from the id.
+        let mut no_path = loaded.clone();
+        no_path.path.clear();
+        assert!(no_path.delete_from(dir).is_err());
+    }
+
+    #[test]
+    fn failed_create_removes_only_its_own_allocated_folder() {
+        let t = temp("failed-create");
+        let dir = &t.0;
+        let mut inst = Instance::new();
+        inst.name = "26.3".into();
+        inst.path = allocate_instance_dir(dir, &inst.name).unwrap();
+        fs::create_dir_all(inst.path.join("minecraft/versions")).unwrap();
+        fs::write(inst.path.join("minecraft/versions/26.3.jar"), b"partial download").unwrap();
+        write_instance(&dir.join("Existing"), "Existing");
+        fs::write(dir.join("unrelated.txt"), b"keep").unwrap();
+
+        // delete() refuses because instance.json was never saved, but remove_allocated_from works.
+        assert!(inst.delete_from(dir).is_err());
+        inst.remove_allocated_from(dir).unwrap();
+        assert!(!inst.path.exists());
+        assert!(dir.join("Existing/instance.json").is_file());
+        assert!(dir.join("unrelated.txt").is_file());
+
+        // A forged path outside the instances folder is refused.
+        let mut forged = inst.clone();
+        forged.path = dir.join("Existing");
+        assert!(forged.remove_allocated_from(dir).is_err());
+        assert!(dir.join("Existing").is_dir());
     }
 }

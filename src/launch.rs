@@ -2,6 +2,7 @@
 
 use crate::data::{self, Account, Instance, Settings};
 use crate::game;
+use crate::location;
 use crate::net::Result;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -264,7 +265,7 @@ pub fn create_shortcut(inst: &Instance) -> Result<()> {
          if(-not (Test-Path -LiteralPath $p)){{exit 1}}",
         quote(&name),
         quote(&inst.id),
-        quote(&data::launcher_dir().to_string_lossy()),
+        quote(&location::default_dir().to_string_lossy()),
         exe = quote(&exe.to_string_lossy()),
     );
     let mut cmd = Command::new("powershell");

@@ -26,18 +26,25 @@ Offline accounts only work on servers with `online-mode=false`. Microsoft login 
 
 ## Where your data lives
 
-Everything is stored in `%APPDATA%\GreenLauncher`, separate from the exe:
+By default everything is stored in `%APPDATA%\GreenLauncher`, separate from the exe:
 
 ```
-%APPDATA%\GreenLauncher\
+<data folder>\
 ├── accounts.json       account list
 ├── settings.json       preferences
 ├── instances\          one folder per instance
-│   └── <id>\
+│   └── <instance name>\
 │       ├── instance.json
 │       └── minecraft\  mods, saves, resource packs, shader packs
-└── runtimes\           downloaded Java runtimes
+├── runtimes\           downloaded Java runtimes
+└── logs\               launch logs
 ```
+
+In **Settings → Data folder** you can **Change...** to another folder (for example `D:\Games\GreenLauncher`), **Reset to default**, or **Open** the current folder. When changing, you can move your existing instances, runtimes, accounts, settings and logs to the new folder, or just switch to a fresh one. Moving copies and verifies every file before removing the old ones, updates saved Java paths, and leaves unrelated files in the new folder alone. Desktop shortcuts keep working because they launch by instance id.
+
+The chosen folder is remembered in `%APPDATA%\GreenLauncher\location.json`, which stays in the default folder and is never moved. Setting `GREENLAUNCHER_DIR` overrides both the default and that pointer file.
+
+Instance folders are named after the instance (with Windows-illegal characters, `;` and `!` replaced, and ` (2)`, ` (3)`… added for duplicates). Existing UUID folders are renamed on startup when possible; the `id` inside `instance.json` never changes.
 
 ## Building from source
 
