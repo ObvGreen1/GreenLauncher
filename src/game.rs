@@ -3,13 +3,14 @@
 use crate::data::{self, Instance, Settings};
 use crate::net::{self, Result};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
+use std::time::UNIX_EPOCH;
 
 const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 
@@ -62,17 +63,44 @@ fn parse_file(path: &Path) -> Result<Value> {
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+#[derive(Clone)]
+struct CachedVersion {
+    stamp: (u64, u64),
+    json: Value,
+}
+
+fn version_cache() -> &'static RwLock<HashMap<PathBuf, CachedVersion>> {
+    static CACHE: OnceLock<RwLock<HashMap<PathBuf, CachedVersion>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let m = fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64))
+}
+
 /// Reads a version json from the instance, fetching it from Mojang if it is missing.
+/// Parsed files are kept in memory until their size or modification time changes.
 pub fn load_version(inst: &Instance, id: &str) -> Result<Value> {
     let path = version_json_path(inst, id);
-    if path.exists() {
-        return parse_file(&path);
+    if let Some(stamp) = file_stamp(&path) {
+        if let Some(cached) = version_cache().read().unwrap().get(&path).filter(|c| c.stamp == stamp) {
+            return Ok(cached.json.clone());
+        }
     }
-    let entry = manifest()?.into_iter().find(|e| e.id == id).ok_or(format!("Unknown Minecraft version: {id}"))?;
-    let body = net::get_string(&entry.url)?;
-    fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
-    fs::write(&path, &body).map_err(err)?;
-    serde_json::from_str(&body).map_err(err)
+    let json = if path.exists() {
+        parse_file(&path)?
+    } else {
+        let entry = manifest()?.into_iter().find(|e| e.id == id).ok_or(format!("Unknown Minecraft version: {id}"))?;
+        let body = net::get_string(&entry.url)?;
+        fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
+        fs::write(&path, &body).map_err(err)?;
+        serde_json::from_str(&body).map_err(err)?
+    };
+    if let Some(stamp) = file_stamp(&path) {
+        version_cache().write().unwrap().insert(path, CachedVersion { stamp, json: json.clone() });
+    }
+    Ok(json)
 }
 
 /// The inheritsFrom chain, vanilla root first.
@@ -355,13 +383,21 @@ pub fn resolve_java(inst: &Instance, settings: &Settings, major: u32, progress: 
     }
 
     static LOCK: Mutex<()> = Mutex::new(());
+    static FOUND: OnceLock<RwLock<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Adoptium has no Java 16 JRE; 17 runs those versions.
     let major = if major == 16 { 17 } else { major };
     let dir = data::runtimes_dir().join(format!("java-{major}"));
     let marker = dir.join(".complete");
-    if let Some(exe) = find_java(&dir).filter(|_| marker.exists() || !dir.join("jre.zip").exists()) {
-        return Ok(exe);
+    let ready = marker.exists() || !dir.join("jre.zip").exists();
+    if ready {
+        if let Some(exe) = FOUND.get_or_init(|| RwLock::new(HashMap::new())).read().unwrap().get(&dir).filter(|p| p.is_file()).cloned() {
+            return Ok(exe);
+        }
+        if let Some(exe) = find_java(&dir) {
+            FOUND.get_or_init(|| RwLock::new(HashMap::new())).write().unwrap().insert(dir.clone(), exe.clone());
+            return Ok(exe);
+        }
     }
     let meta = net::get_json(&format!(
         "https://api.adoptium.net/v3/assets/latest/{major}/hotspot?os=windows&architecture=x64&image_type=jre"
@@ -372,7 +408,9 @@ pub fn resolve_java(inst: &Instance, settings: &Settings, major: u32, progress: 
     unzip(&archive, &dir)?;
     fs::write(&marker, "").map_err(err)?;
     let _ = fs::remove_file(&archive);
-    find_java(&dir).ok_or("JRE extraction failed - no java.exe found".into())
+    let exe = find_java(&dir).ok_or("JRE extraction failed - no java.exe found")?;
+    FOUND.get_or_init(|| RwLock::new(HashMap::new())).write().unwrap().insert(dir, exe.clone());
+    Ok(exe)
 }
 
 pub fn latest_fabric() -> Result<String> {

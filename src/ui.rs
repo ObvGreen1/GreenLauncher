@@ -192,6 +192,7 @@ impl App {
         self.edit = None;
         self.console.text.clear();
         net::configure(&self.settings.proxy);
+        net::clear_cache();
         theme::apply(ctx, &self.settings.theme);
         if self.settings_draft.is_some() {
             self.settings_draft = Some(self.settings.clone());

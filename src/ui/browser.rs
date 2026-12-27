@@ -21,7 +21,8 @@ struct PlanItem {
 /// What will be downloaded, plus required projects that have no compatible file.
 type Plan = (Vec<PlanItem>, Vec<String>);
 
-type Details = Result<(Project, Vec<Version>), String>;
+/// Project details with its description already converted to plain text.
+type Details = Result<(Project, String, Vec<Version>), String>;
 
 pub struct Browser {
     kind: Kind,
@@ -70,7 +71,7 @@ impl Browser {
 
     fn versions(&self, project: &str) -> &[Version] {
         match self.details.get(project) {
-            Some(Some(Ok((_, versions)))) => versions,
+            Some(Some(Ok((_, _, versions)))) => versions,
             _ => &[],
         }
     }
@@ -165,7 +166,10 @@ impl App {
         b.details.insert(project.to_string(), None);
         let (id, project, target, kind) = (id.to_string(), project.to_string(), b.target.clone(), b.kind);
         self.spawn(move || {
-            let result = modrinth::project(&project).and_then(|p| Ok((p, modrinth::versions(&target, &project)?)));
+            let result = modrinth::project(&project).and_then(|p| {
+                let plain = modrinth::plain_text(&p.body);
+                Ok((p, plain, modrinth::versions(&target, &project)?))
+            });
             Box::new(move |app: &mut App| {
                 if let Some(b) = app.edit.as_mut().filter(|d| d.id == id).and_then(|d| d.browser.as_mut()).filter(|b| b.kind == kind) {
                     b.details.insert(project, Some(result));
@@ -282,7 +286,7 @@ impl App {
                         self.browser_details(&d.id, b, &project);
                     }
                 }
-                Some(Some(Ok((info, versions)))) => {
+                Some(Some(Ok((info, plain, versions)))) => {
                     ui.label(RichText::new(&info.title).strong().size(18.0));
                     if let Some(hit) = b.hits.iter().find(|h| h.project_id == project) {
                         ui.label(RichText::new(format!("by {}  ·  {} downloads", hit.author, count(hit.downloads))).color(p.muted));
@@ -293,7 +297,7 @@ impl App {
                     }
                     ui.separator();
                     egui::ScrollArea::vertical().id_salt(&project).auto_shrink([false, false]).show(ui, |ui| {
-                        ui.add(egui::Label::new(modrinth::plain_text(&info.body)).wrap());
+                        ui.add(egui::Label::new(plain.as_str()).wrap());
                     });
                 }
             }

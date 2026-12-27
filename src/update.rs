@@ -45,8 +45,9 @@ fn newer(json: &Value, current: &str) -> Result<Option<Release>> {
     Ok(Some(Release { version: tag.trim_start_matches('v').into(), url: url.into(), sha256: sha256.into() }))
 }
 
-pub fn check() -> Result<Option<Release>> {
-    newer(&net::get_json(LATEST)?, CURRENT)
+pub fn check(manual: bool) -> Result<Option<Release>> {
+    let json = if manual { net::get_json_fresh(LATEST)? } else { net::get_json(LATEST)? };
+    newer(&json, CURRENT)
 }
 
 fn suffixed(exe: &Path, suffix: &str) -> PathBuf {

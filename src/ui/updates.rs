@@ -31,7 +31,7 @@ impl App {
     pub(super) fn check_for_updates(&mut self, manual: bool) {
         self.updates.state = UpdateState::Checking;
         self.spawn(move || {
-            let result = update::check();
+            let result = update::check(manual);
             Box::new(move |app: &mut App| {
                 app.updates.state = match result {
                     Ok(Some(release)) => {

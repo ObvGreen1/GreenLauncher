@@ -21,6 +21,7 @@ build/
 # Local launcher data — never belongs in the repo
 *.log
 logs/
+cache/
 accounts.json
 settings.json
 location.json

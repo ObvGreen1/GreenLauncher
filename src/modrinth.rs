@@ -1,18 +1,84 @@
 //! Modrinth v2 browsing and installing, plus the list of files already in an instance.
 
+use crate::cache;
 use crate::data::Instance;
 use crate::net::{self, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
 use std::time::UNIX_EPOCH;
 
 const API: &str = "https://api.modrinth.com/v2";
 pub const PAGE_SIZE: usize = 25;
 const DISABLED: &str = ".disabled";
+const MAX_CACHE_ENTRIES: usize = 4000;
+const CONTENT_TTL: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Metadata derived from local files and Modrinth hashes, so reopening a content
+/// page needs neither SHA-1 hashing nor network requests for unchanged files.
+#[derive(Serialize, Deserialize, Default)]
+struct ContentCache {
+    files: HashMap<String, CachedFile>,
+    hashes: HashMap<String, CachedHash>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct CachedFile {
+    title: String,
+    version: String,
+    inner_icon: String,
+    hash: String,
+    touched: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct CachedHash {
+    project_id: String,
+    version: String,
+    title: String,
+    slug: String,
+    icon_url: String,
+    touched: u64,
+}
+
+fn content_cache() -> &'static RwLock<ContentCache> {
+    static CACHE: OnceLock<RwLock<ContentCache>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(cache::read("content.json")))
+}
+
+fn prune_map<T>(map: &mut HashMap<String, T>, touched: impl Fn(&T) -> u64) {
+    if map.len() <= MAX_CACHE_ENTRIES {
+        return;
+    }
+    let mut oldest: Vec<_> = map.iter().map(|(key, v)| (touched(v), key.clone())).collect();
+    oldest.sort_unstable_by_key(|(time, _)| *time);
+    let drop = oldest.len() - MAX_CACHE_ENTRIES * 3 / 4;
+    for (_, key) in oldest.drain(..drop) {
+        map.remove(&key);
+    }
+}
+
+fn save_content_cache() {
+    let mut cache = content_cache().write().unwrap();
+    prune_map(&mut cache.files, |c| c.touched);
+    prune_map(&mut cache.hashes, |c| c.touched);
+    cache::write("content.json", &*cache);
+}
+
+fn file_key(path: &Path, len: u64, modified_ms: u64) -> String {
+    format!("{}|{len}|{modified_ms}", path.display())
+}
+
+fn stat(path: &Path) -> Option<(u64, u64)> {
+    let m = fs::metadata(path).ok()?;
+    let modified_ms = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
+    Some((m.len(), modified_ms))
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -296,65 +362,150 @@ fn read_fabric_info(path: &Path, item: &mut Local) {
     item.inner_icon = text(&json, "icon");
 }
 
-/// Reads the folder without touching the network.
+/// Reads the folder without touching the network; unchanged files come from the cache.
 pub fn scan(dir: &Path) -> Vec<Local> {
     let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    let now = cache::millis();
+    let mut cache = content_cache().write().unwrap();
     let mut out: Vec<Local> = entries
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_file() && is_content(p))
         .map(|path| {
-            let modified_ms = fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_millis() as u64);
+            let (len, modified_ms) = stat(&path).unwrap_or((0, 0));
+            let key = file_key(&path, len, modified_ms);
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let name = name.strip_suffix(DISABLED).unwrap_or(&name);
-            let title = name.rsplit_once('.').map_or(name, |(stem, _)| stem).to_string();
-            let mut item = Local { enabled: is_enabled(&path), modified_ms, title, path: path.clone(), ..Default::default() };
-            read_fabric_info(&path, &mut item);
+            let fallback = name.rsplit_once('.').map_or(name, |(stem, _)| stem).to_string();
+            let cached = cache.files.get(&key);
+            let mut item = Local {
+                enabled: is_enabled(&path),
+                modified_ms,
+                title: cached.map_or_else(|| fallback.clone(), |c| c.title.clone()),
+                version: cached.map_or_else(String::new, |c| c.version.clone()),
+                inner_icon: cached.map_or_else(String::new, |c| c.inner_icon.clone()),
+                path: path.clone(),
+                ..Default::default()
+            };
+            if cached.is_none() {
+                read_fabric_info(&path, &mut item);
+                cache.files.insert(key, CachedFile {
+                    title: item.title.clone(),
+                    version: item.version.clone(),
+                    inner_icon: item.inner_icon.clone(),
+                    hash: String::new(),
+                    touched: now,
+                });
+            }
             item
         })
         .collect();
     out.sort_by_key(|l| l.title.to_lowercase());
+    drop(cache);
+    save_content_cache();
     out
 }
 
 /// Fills in titles, icons and versions for the files Modrinth recognises.
 pub fn identify(items: &mut [Local]) -> Result<()> {
-    let hashes: Vec<Option<String>> = items.iter().map(|i| sha1_of(&i.path).ok()).collect();
-    let known: Vec<&String> = hashes.iter().flatten().collect();
-    if known.is_empty() {
-        return Ok(());
-    }
-    let by_hash = net::post_json(&format!("{API}/version_files"), &serde_json::json!({ "hashes": known, "algorithm": "sha1" }))?;
-    let mut ids: Vec<&str> = by_hash.as_object().into_iter().flatten().filter_map(|(_, v)| v["project_id"].as_str()).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let ids = serde_json::to_string(&ids).map_err(|e| e.to_string())?;
-    let projects: HashMap<String, Project> = net::get_json(&format!("{API}/projects?ids={}", encode(&ids)))?
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(parse_project)
-        .map(|p| (p.id.clone(), p))
-        .collect();
-    for (item, hash) in items.iter_mut().zip(hashes) {
-        let Some(found) = hash.and_then(|h| by_hash.get(&h)) else { continue };
-        item.project_id = text(found, "project_id");
-        item.version = text(found, "version_number");
-        if let Some(p) = projects.get(&item.project_id) {
-            item.title = p.title.clone();
-            item.slug = p.slug.clone();
-            item.icon_url = p.icon_url.clone();
+    let now = cache::millis();
+    let mut keys = Vec::with_capacity(items.len());
+    let mut hashes: Vec<Option<String>> = Vec::with_capacity(items.len());
+    {
+        let mut cache = content_cache().write().unwrap();
+        for item in items.iter() {
+            let key = stat(&item.path).map_or_else(String::new, |(len, m)| file_key(&item.path, len, m));
+            let hash = if !key.is_empty() {
+                cache.files.get(&key).map(|c| c.hash.clone()).filter(|h| !h.is_empty())
+            } else {
+                None
+            };
+            let hash = hash.or_else(|| sha1_of(&item.path).ok());
+            if let (Some(c), Some(h)) = (cache.files.get_mut(&key), &hash) {
+                c.hash = h.clone();
+                c.touched = now;
+            }
+            keys.push(key);
+            hashes.push(hash);
         }
     }
+    let unknown: Vec<&String> = {
+        let cache = content_cache().read().unwrap();
+        hashes.iter().flatten().filter(|h| cache.hashes.get(h.as_str()).map_or(true, |c| now.saturating_sub(c.touched) > CONTENT_TTL)).collect()
+    };
+    let result = (|| -> Result<()> {
+        if !unknown.is_empty() {
+            let by_hash = net::post_json(&format!("{API}/version_files"), &serde_json::json!({ "hashes": unknown, "algorithm": "sha1" }))?;
+            let mut cache = content_cache().write().unwrap();
+            for (hash, found) in by_hash.as_object().into_iter().flatten() {
+                let project_id = text(found, "project_id");
+                if !project_id.is_empty() {
+                    cache.hashes.insert(hash.clone(), CachedHash {
+                        project_id,
+                        version: text(found, "version_number"),
+                        title: String::new(),
+                        slug: String::new(),
+                        icon_url: String::new(),
+                        touched: now,
+                    });
+                }
+            }
+        }
+        let ids: Vec<String> = {
+            let cache = content_cache().read().unwrap();
+            let mut ids: Vec<String> = hashes
+                .iter()
+                .flatten()
+                .filter_map(|h| cache.hashes.get(h))
+                .filter(|c| c.title.is_empty())
+                .map(|c| c.project_id.clone())
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        };
+        if !ids.is_empty() {
+            let encoded = serde_json::to_string(&ids).map_err(|e| e.to_string())?;
+            let projects: HashMap<String, Project> = net::get_json(&format!("{API}/projects?ids={}", encode(&encoded)))?
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(parse_project)
+                .map(|p| (p.id.clone(), p))
+                .collect();
+            let mut cache = content_cache().write().unwrap();
+            for info in cache.hashes.values_mut() {
+                if info.title.is_empty() {
+                    if let Some(p) = projects.get(&info.project_id) {
+                        info.title = p.title.clone();
+                        info.slug = p.slug.clone();
+                        info.icon_url = p.icon_url.clone();
+                        info.touched = now;
+                    }
+                }
+            }
+        }
+        let mut cache = content_cache().write().unwrap();
+        for (item, (key, hash)) in items.iter_mut().zip(keys.iter().zip(hashes.iter())) {
+            let Some(info) = hash.as_ref().and_then(|h| cache.hashes.get(h)) else { continue };
+            item.project_id = info.project_id.clone();
+            item.version = info.version.clone();
+            if !info.title.is_empty() {
+                item.title = info.title.clone();
+                item.slug = info.slug.clone();
+                item.icon_url = info.icon_url.clone();
+            }
+            if let Some(file) = cache.files.get_mut(key) {
+                file.title = item.title.clone();
+                file.version = item.version.clone();
+                file.touched = now;
+            }
+        }
+        Ok(())
+    })();
+    save_content_cache();
     items.sort_by_key(|l| l.title.to_lowercase());
-    Ok(())
+    result
 }
 
 /// Replaces a file with the newest compatible version. Returns false if it was already current.
@@ -480,6 +631,37 @@ mod tests {
         let after = scan(&dir);
         assert_eq!(after.len(), 1);
         assert!(!after[0].enabled, "an update must not switch a disabled file back on");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn identify_uses_cached_metadata_without_network() {
+        let dir = temp("cache");
+        let file = dir.join("Sodium.jar");
+        fs::write(&file, b"fake mod").unwrap();
+        let hash = sha1_of(&file).unwrap();
+        let mut items = scan(&dir);
+        assert!(items[0].project_id.is_empty());
+
+        let (_, modified_ms) = stat(&file).unwrap();
+        let key = file_key(&file, 8, modified_ms);
+        {
+            let mut cache = content_cache().write().unwrap();
+            if let Some(entry) = cache.files.get_mut(&key) {
+                entry.hash = hash.clone();
+            }
+            cache.hashes.insert(hash, CachedHash {
+                project_id: "AANobbMI".into(),
+                version: "0.6.13".into(),
+                title: "Sodium".into(),
+                slug: "sodium".into(),
+                icon_url: "https://cdn.modrinth.com/x.png".into(),
+                touched: cache::millis(),
+            });
+        }
+        identify(&mut items).unwrap();
+        assert_eq!((items[0].title.as_str(), items[0].project_id.as_str(), items[0].version.as_str()), ("Sodium", "AANobbMI", "0.6.13"));
+        assert_eq!(scan(&dir)[0].title, "Sodium");
         fs::remove_dir_all(dir).unwrap();
     }
 

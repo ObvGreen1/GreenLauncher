@@ -12,7 +12,32 @@ use eframe::egui::{self, RichText, Sense};
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Keeps a folder listing across frames and refreshes it at most once per second.
+#[derive(Default)]
+struct DirList<T> {
+    at: Option<Instant>,
+    items: Vec<T>,
+}
+
+impl<T> DirList<T> {
+    fn cached(&mut self, ttl: Duration, load: impl FnOnce() -> Vec<T>) -> &[T] {
+        if self.at.is_some_and(|t| t.elapsed() < ttl) {
+            return &self.items;
+        }
+        self.items = load();
+        self.at = Some(Instant::now());
+        &self.items
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
+        self.at = None;
+    }
+}
+
+const DIR_TTL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Page {
@@ -75,6 +100,9 @@ pub struct Editor {
     versions: Option<(String, bool, Option<Result<Vec<VersionEntry>, String>>)>,
     log_file: Option<PathBuf>,
     log_text: Option<String>,
+    worlds: DirList<(PathBuf, u64)>,
+    other_logs: DirList<PathBuf>,
+    screenshots: DirList<PathBuf>,
 }
 
 impl Editor {
@@ -99,6 +127,9 @@ impl Editor {
             versions: None,
             log_file: None,
             log_text: None,
+            worlds: DirList::default(),
+            other_logs: DirList::default(),
+            screenshots: DirList::default(),
         }
     }
 
@@ -107,6 +138,9 @@ impl Editor {
         self.items_kind = None;
         self.components = None;
         self.selected.clear();
+        self.worlds.clear();
+        self.other_logs.clear();
+        self.screenshots.clear();
     }
 }
 
@@ -689,14 +723,17 @@ impl App {
     }
 
     fn other_logs_page(&mut self, ui: &mut egui::Ui, d: &mut Editor, inst: &Instance, p: &Palette) {
-        let mut files: Vec<PathBuf> = ["logs", "crash-reports"]
-            .iter()
-            .flat_map(|dir| std::fs::read_dir(inst.minecraft_dir().join(dir)).into_iter().flatten().flatten())
-            .map(|e| e.path())
-            .filter(|p| p.is_file())
-            .collect();
-        files.sort();
-        files.reverse();
+        let files = d.other_logs.cached(DIR_TTL, || {
+            let mut files: Vec<PathBuf> = ["logs", "crash-reports"]
+                .iter()
+                .flat_map(|dir| std::fs::read_dir(inst.minecraft_dir().join(dir)).into_iter().flatten().flatten())
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .collect();
+            files.sort();
+            files.reverse();
+            files
+        }).to_vec();
         let current = d.log_file.as_ref().and_then(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned());
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("log-file").width(360.0).selected_text(current.unwrap_or_else(|| "Choose a log file".into())).show_ui(ui, |ui| {
@@ -730,18 +767,21 @@ impl App {
     }
 
     fn worlds_page(&mut self, ui: &mut egui::Ui, d: &mut Editor, inst: &Instance, p: &Palette) {
-        let mut worlds: Vec<(PathBuf, u64)> = std::fs::read_dir(inst.saves_dir())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.path().is_dir())
-            .map(|e| {
-                let level = std::fs::metadata(e.path().join("level.dat")).and_then(|m| m.modified());
-                let played = level.ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
-                (e.path(), played)
-            })
-            .collect();
-        worlds.sort_by_key(|w| std::cmp::Reverse(w.1));
+        let worlds = d.worlds.cached(DIR_TTL, || {
+            let mut worlds: Vec<(PathBuf, u64)> = std::fs::read_dir(inst.saves_dir())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| {
+                    let level = std::fs::metadata(e.path().join("level.dat")).and_then(|m| m.modified());
+                    let played = level.ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
+                    (e.path(), played)
+                })
+                .collect();
+            worlds.sort_by_key(|w| std::cmp::Reverse(w.1));
+            worlds
+        }).to_vec();
         if ui.button("Open saves folder").clicked() {
             self.open_or_report(d, inst.saves_dir());
         }
@@ -769,15 +809,18 @@ impl App {
 
     fn screenshots_page(&mut self, ui: &mut egui::Ui, d: &mut Editor, inst: &Instance, p: &Palette) {
         let dir = inst.minecraft_dir().join("screenshots");
-        let mut shots: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")))
-            .collect();
-        shots.sort();
-        shots.reverse();
+        let shots = d.screenshots.cached(DIR_TTL, || {
+            let mut shots: Vec<PathBuf> = std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")))
+                .collect();
+            shots.sort();
+            shots.reverse();
+            shots
+        }).to_vec();
         if ui.button("Open screenshots folder").clicked() {
             self.open_or_report(d, dir);
         }
