@@ -47,7 +47,7 @@ pub enum ProxyType {
     Http,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct ProxySettings {
     #[serde(rename = "type")]
@@ -129,7 +129,7 @@ pub struct Overrides {
     pub join_server: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub theme: String,
@@ -149,6 +149,9 @@ pub struct Settings {
     pub commands: Commands,
     /// One NAME=value pair per line.
     pub env_vars: String,
+    pub check_updates: bool,
+    /// A version the user chose not to be asked about again.
+    pub skipped_version: String,
 }
 
 impl Settings {
@@ -206,6 +209,8 @@ impl Default for Settings {
             window: GameWindow::default(),
             commands: Commands::default(),
             env_vars: String::new(),
+            check_updates: true,
+            skipped_version: String::new(),
         }
     }
 }

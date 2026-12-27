@@ -136,6 +136,9 @@ pub enum Icon {
     Worlds,
     Screenshots,
     Logs,
+    Brush,
+    Java,
+    Update,
 }
 
 /// Sidebar entry: icon and label, filled with the accent when selected.
@@ -181,6 +184,23 @@ fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([at(0.52, 0.7), at(0.76, 0.7)], line);
         }
         Icon::Head => pixels(painter, rect, &HEAD, Color32::from_rgb(0x8a, 0x62, 0x48)),
+        Icon::Brush => {
+            painter.line_segment([at(0.92, 0.08), at(0.46, 0.54)], Stroke::new(3.0_f32, color));
+            painter.circle_filled(at(0.3, 0.7), rect.width() * 0.19, color);
+            painter.line_segment([at(0.2, 0.78), at(0.06, 0.95)], line);
+        }
+        Icon::Java => {
+            painter.add(egui::Shape::closed_line(vec![at(0.12, 0.44), at(0.7, 0.44), at(0.62, 0.92), at(0.2, 0.92)], line));
+            painter.add(egui::Shape::line(vec![at(0.7, 0.52), at(0.92, 0.56), at(0.86, 0.74), at(0.66, 0.74)], line));
+            for x in [0.28, 0.52] {
+                painter.add(egui::Shape::line(vec![at(x, 0.3), at(x + 0.08, 0.2), at(x, 0.1)], line));
+            }
+        }
+        Icon::Update => {
+            painter.line_segment([at(0.5, 0.08), at(0.5, 0.64)], line);
+            painter.add(egui::Shape::line(vec![at(0.28, 0.44), at(0.5, 0.66), at(0.72, 0.44)], line));
+            painter.add(egui::Shape::line(vec![at(0.1, 0.72), at(0.1, 0.92), at(0.9, 0.92), at(0.9, 0.72)], line));
+        }
         Icon::Version => block_icon(painter, rect),
         Icon::Mods => {
             let points = (0..10)

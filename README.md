@@ -18,6 +18,7 @@ Not affiliated with Mojang or Microsoft. Minecraft is a trademark of Mojang AB.
 - OLED, Graphite and Light themes
 - SOCKS5 / HTTP proxy support
 - Desktop shortcuts that launch an instance directly
+- One-click updates from inside the launcher
 
 ## Download
 

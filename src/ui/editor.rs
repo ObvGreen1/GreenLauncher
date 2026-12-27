@@ -195,6 +195,7 @@ impl App {
         let Some(inst) = self.instance(&d.id).cloned() else { return };
         let builder = egui::ViewportBuilder::default()
             .with_title(format!("{} - GreenLauncher", inst.name))
+            .with_icon(crate::app_icon())
             .with_inner_size([1080.0, 680.0])
             .with_min_inner_size([860.0, 520.0]);
         let mut close = false;

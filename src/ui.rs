@@ -5,6 +5,7 @@ use crate::icons::Icons;
 mod browser;
 mod editor;
 mod settings;
+mod updates;
 
 use crate::game::{self, VersionEntry};
 use crate::launch::{self, ChildSlot, Event};
@@ -14,6 +15,8 @@ use crate::net;
 use crate::widgets::{self, Icon};
 use eframe::egui::{self, RichText, Rounding, Sense, Stroke};
 use editor::Editor;
+use settings::Section;
+use updates::{UpdateState, Updates};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -82,9 +85,10 @@ pub struct App {
     icons: Icons,
     /// The settings each running instance was launched with.
     sessions: HashMap<String, Settings>,
-    accounts_open: bool,
+    settings_section: Section,
+    updates: Updates,
+    logo: egui::TextureHandle,
     new_account: String,
-    account_pick: Option<usize>,
     settings_draft: Option<Settings>,
     group_draft: Option<(String, String)>,
     confirm_delete: Option<String>,
@@ -122,7 +126,7 @@ impl App {
         theme::apply(&cc.egui_ctx, &settings.theme);
         let (events_tx, events) = channel();
         let (jobs_tx, jobs) = channel();
-        Self {
+        let mut app = Self {
             ctx: cc.egui_ctx.clone(),
             settings,
             accounts: data::load_accounts(),
@@ -141,9 +145,10 @@ impl App {
             edit: None,
             icons: Icons::new(),
             sessions: HashMap::new(),
-            accounts_open: false,
+            settings_section: Section::General,
+            updates: Updates::default(),
+            logo: load_logo(&cc.egui_ctx),
             new_account: String::new(),
-            account_pick: None,
             settings_draft: None,
             group_draft: None,
             confirm_delete: None,
@@ -154,7 +159,11 @@ impl App {
             first_frame: true,
             auto_launch,
             last_reload: std::time::Instant::now(),
+        };
+        if cfg!(windows) && app.settings.check_updates {
+            app.check_for_updates(false);
         }
+        app
     }
 
     /// Runs `work` on a thread; the closure it returns is applied to the app.
@@ -184,7 +193,9 @@ impl App {
         self.console.text.clear();
         net::configure(&self.settings.proxy);
         theme::apply(ctx, &self.settings.theme);
-        self.settings_draft = Some(self.settings.clone());
+        if self.settings_draft.is_some() {
+            self.settings_draft = Some(self.settings.clone());
+        }
     }
 
     fn location_ready(&mut self, ctx: &egui::Context) {
@@ -282,6 +293,10 @@ impl App {
 
     fn launch(&mut self, id: &str) {
         let Some(inst) = self.instance(id).cloned() else { return };
+        if matches!(self.updates.state, UpdateState::Installing(_)) {
+            self.alert = Some("Wait for the update to finish.".into());
+            return;
+        }
         if self.running.contains_key(id) {
             self.alert = Some("Instance is already running.".into());
             return;
@@ -289,7 +304,7 @@ impl App {
         let wanted = self.accounts.iter().find(|a| a.username == inst.overrides.account);
         let Some(account) = wanted.or_else(|| self.accounts.first()).cloned() else {
             self.alert = Some("No account configured. Add an account first.".into());
-            self.accounts_open = true;
+            self.open_settings(Section::Accounts);
             return;
         };
         let slot: ChildSlot = Arc::default();
@@ -449,6 +464,9 @@ impl App {
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
+            let (logo, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::hover());
+            egui::Image::new(&self.logo).paint_at(ui, logo);
+            ui.add_space(6.0);
             if widgets::tool_button(ui, p, Icon::Add, "Add instance").clicked() {
                 self.open_create();
             }
@@ -472,7 +490,7 @@ impl App {
                 }
             });
             if widgets::tool_button(ui, p, Icon::Settings, "Settings").clicked() {
-                self.settings_draft = Some(self.settings.clone());
+                self.open_settings(Section::General);
             }
             if widgets::tool_button(ui, p, Icon::Console, "Console").clicked() {
                 self.show_console("log");
@@ -480,7 +498,7 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let account = self.accounts.first().map_or("Add an account", |a| a.username.as_str());
                 if widgets::tool_button(ui, p, Icon::Head, account).clicked() {
-                    self.accounts_open = true;
+                    self.open_settings(Section::Accounts);
                 }
                 ui.add_space(8.0);
                 let width = (ui.available_width() - 16.0).clamp(0.0, 220.0);
@@ -770,40 +788,6 @@ impl App {
         }
     }
 
-    fn accounts_dialog(&mut self, ctx: &egui::Context) {
-        if !self.accounts_open {
-            return;
-        }
-        let mut open = true;
-        modal("Accounts", [380.0, 300.0]).open(&mut open).order(egui::Order::Foreground).show(ctx, |ui| {
-            ui.label("Offline accounts (Microsoft login coming later):");
-            for (i, a) in self.accounts.iter().enumerate() {
-                if ui.selectable_label(self.account_pick == Some(i), format!("{}  ({})", a.username, a.kind)).clicked() {
-                    self.account_pick = Some(i);
-                }
-            }
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.new_account).hint_text("Offline username (max 16 chars)"));
-                if ui.button("Add offline account").clicked() {
-                    match data::add_offline(&mut self.accounts, &self.new_account) {
-                        Ok(()) => self.new_account.clear(),
-                        Err(e) => self.alert = Some(e),
-                    }
-                }
-            });
-            if ui.button("Remove selected").clicked() {
-                if let Some(i) = self.account_pick.take().filter(|i| *i < self.accounts.len()) {
-                    self.accounts.remove(i);
-                    if let Err(e) = data::save_accounts(&self.accounts) {
-                        self.alert = Some(e.to_string());
-                    }
-                }
-            }
-            ui.label("Note: offline mode only works on servers with online-mode=false.");
-        });
-        self.accounts_open = open;
-    }
-
     fn location_dialog(&mut self, ctx: &egui::Context) {
         if self.location_busy {
             return;
@@ -884,6 +868,9 @@ impl App {
             }
         }
 
+    }
+
+    fn alert_dialog(&mut self, ctx: &egui::Context) {
         if let Some(message) = self.alert.clone() {
             modal("GreenLauncher", [360.0, 100.0]).order(egui::Order::Foreground).show(ctx, |ui| {
                 egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| ui.label(&message));
@@ -899,7 +886,7 @@ impl App {
             return;
         }
         let p = theme::palette(&self.settings.theme);
-        let builder = egui::ViewportBuilder::default().with_title(self.console.title.clone()).with_inner_size([760.0, 520.0]);
+        let builder = egui::ViewportBuilder::default().with_icon(crate::app_icon()).with_title(self.console.title.clone()).with_inner_size([760.0, 520.0]);
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("console"), builder, |ctx, _| {
             egui::TopBottomPanel::top("console-bar").show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -947,6 +934,14 @@ impl App {
             }
         });
     }
+}
+
+fn load_logo(ctx: &egui::Context) -> egui::TextureHandle {
+    let icon = crate::app_icon();
+    let full = image::RgbaImage::from_raw(icon.width, icon.height, icon.rgba.clone()).unwrap_or_default();
+    let small = image::imageops::resize(&full, 48, 48, image::imageops::FilterType::Lanczos3);
+    let image = egui::ColorImage::from_rgba_unmultiplied([48, 48], &small);
+    ctx.load_texture("logo", image, egui::TextureOptions::LINEAR)
 }
 
 /// Only lays out the visible lines, so long logs stay fast.
@@ -1007,7 +1002,7 @@ impl eframe::App for App {
         }
 
         // Enter launches and Delete removes, unless a text field or dialog has the focus.
-        let dialog = self.create.is_some() || self.edit.is_some() || self.accounts_open || self.settings_draft.is_some()
+        let dialog = self.create.is_some() || self.edit.is_some() || self.settings_draft.is_some() || self.updates.prompt
             || self.group_draft.is_some() || self.confirm_delete.is_some() || self.location_confirm.is_some()
             || self.alert.is_some();
         if !dialog && !ctx.wants_keyboard_input() {
@@ -1024,10 +1019,14 @@ impl eframe::App for App {
         self.main_window(ctx);
         self.create_dialog(ctx);
         self.edit_dialog(ctx);
-        self.accounts_dialog(ctx);
-        self.settings_dialog(ctx);
+        self.settings_window(ctx);
         self.small_dialogs(ctx);
-        self.location_dialog(ctx);
+        // While the settings window is open these are drawn inside it.
+        if self.settings_draft.is_none() {
+            self.location_dialog(ctx);
+            self.update_prompt(ctx);
+            self.alert_dialog(ctx);
+        }
         self.console_window(ctx);
         // Picks up playtime saved by running games.
         if !self.running.is_empty() {

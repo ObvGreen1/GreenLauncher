@@ -1,13 +1,43 @@
 //! The launcher settings window and the per-instance settings page.
 
+use super::updates::UpdateState;
 use super::{open_folder, App, LocationConfirm};
 use crate::data::{self, Behaviour, Commands, GameWindow, Instance, Memory, ProxyType, Settings};
 use crate::location;
 use crate::net;
-use crate::theme;
+use crate::theme::{self, Palette};
+use crate::update;
+use crate::widgets::{self, Icon};
 use eframe::egui::{self, RichText};
 
-const SECTIONS: [&str; 6] = ["General", "Game", "Java", "Commands", "Network", "Data folder"];
+#[derive(Clone, Copy, PartialEq)]
+pub enum Section {
+    General,
+    Appearance,
+    Minecraft,
+    Java,
+    Accounts,
+    Commands,
+    Proxy,
+    DataFolder,
+    Updates,
+}
+
+const SECTIONS: [(Section, Icon, &str); 9] = [
+    (Section::General, Icon::Settings, "General"),
+    (Section::Appearance, Icon::Brush, "Appearance"),
+    (Section::Minecraft, Icon::Version, "Minecraft"),
+    (Section::Java, Icon::Java, "Java"),
+    (Section::Accounts, Icon::Head, "Accounts"),
+    (Section::Commands, Icon::Console, "Commands"),
+    (Section::Proxy, Icon::Worlds, "Proxy"),
+    (Section::DataFolder, Icon::Folder, "Data folder"),
+    (Section::Updates, Icon::Update, "Updates"),
+];
+
+fn viewport() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("settings")
+}
 
 fn memory_fields(ui: &mut egui::Ui, min: &mut u32, max: &mut u32) {
     egui::Grid::new("memory").num_columns(2).show(ui, |ui| {
@@ -131,48 +161,66 @@ impl App {
         }
     }
 
-    pub(super) fn settings_dialog(&mut self, ctx: &egui::Context) {
+    /// Opens the settings window on a section, or brings it forward.
+    pub(super) fn open_settings(&mut self, section: Section) {
+        self.settings_section = section;
+        if self.settings_draft.is_none() {
+            self.settings_draft = Some(self.settings.clone());
+        }
+        self.ctx.send_viewport_cmd_to(viewport(), egui::ViewportCommand::Focus);
+    }
+
+    pub(super) fn settings_window(&mut self, ctx: &egui::Context) {
         let Some(mut s) = self.settings_draft.take() else { return };
-        let mut open = true;
-        let (mut save, mut cancel) = (false, false);
-        let id = egui::Id::new("settings-section");
-        let mut section = ctx.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
-        super::modal("Settings", [640.0, 440.0]).open(&mut open).resizable(false).show(ctx, |ui| {
-            ui.set_width(640.0);
-            ui.horizontal_top(|ui| {
-                // The vertical separator takes all the height it is offered.
-                ui.set_max_height(400.0);
-                ui.vertical(|ui| {
-                    ui.set_width(120.0);
-                    for (i, name) in SECTIONS.iter().enumerate() {
-                        ui.selectable_value(&mut section, i, *name);
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Settings - GreenLauncher")
+            .with_icon(crate::app_icon())
+            .with_inner_size([900.0, 600.0])
+            .with_min_inner_size([760.0, 480.0]);
+        let (mut save, mut close) = (false, false);
+        ctx.show_viewport_immediate(viewport(), builder, |ctx, _| {
+            let p = theme::palette(&self.settings.theme);
+            let frame = egui::Frame::none().fill(p.background).inner_margin(egui::Margin::same(10.0));
+            egui::TopBottomPanel::bottom("settings-bar").frame(frame).show(ctx, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close |= ui.button("Cancel").clicked();
+                    save |= ui.add(egui::Button::new(RichText::new("Save").color(p.ink).strong()).fill(p.accent)).clicked();
+                });
+            });
+            egui::SidePanel::left("settings-nav").exact_width(170.0).resizable(false).frame(frame).show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (section, icon, label) in SECTIONS {
+                    if widgets::nav_item(ui, &p, icon, label, self.settings_section == section).clicked() {
+                        self.settings_section = section;
                     }
-                });
+                }
+            });
+            egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+                let section = self.settings_section;
+                let title = SECTIONS.iter().find(|x| x.0 == section).map_or("", |x| x.2);
+                ui.label(RichText::new(title).strong().size(16.0));
                 ui.separator();
-                ui.vertical(|ui| {
-                    ui.set_width(480.0);
-                    egui::ScrollArea::vertical().id_salt(section).max_height(400.0).min_scrolled_height(400.0).auto_shrink([false, false]).show(ui, |ui| {
-                        match section {
-                            0 => general_section(ui, &mut s),
-                            1 => game_section(ui, &mut s),
-                            2 => java_section(ui, &mut s),
-                            3 => {
-                                command_fields(ui, &mut s.commands);
-                                env_field(ui, &mut s.env_vars);
-                            }
-                            4 => network_section(ui, &mut s),
-                            _ => self.data_section(ui),
-                        }
-                    });
+                egui::ScrollArea::vertical().id_salt(title).auto_shrink([false, false]).show(ui, |ui| match section {
+                    Section::General => general_section(ui, &mut s),
+                    Section::Appearance => appearance_section(ui, &mut s),
+                    Section::Minecraft => window_fields(ui, &mut s.window),
+                    Section::Java => java_section(ui, &mut s),
+                    Section::Accounts => self.accounts_section(ui, &p),
+                    Section::Commands => {
+                        command_fields(ui, &mut s.commands);
+                        env_field(ui, &mut s.env_vars);
+                    }
+                    Section::Proxy => proxy_section(ui, &mut s),
+                    Section::DataFolder => self.data_section(ui),
+                    Section::Updates => self.updates_section(ui, &p, &mut s),
                 });
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                save = ui.button("Save").clicked();
-                cancel = ui.button("Cancel").clicked();
-            });
+            // Questions raised from here have to appear in this window.
+            self.location_dialog(ctx);
+            self.update_prompt(ctx);
+            self.alert_dialog(ctx);
+            close |= ctx.input(|i| i.viewport().close_requested());
         });
-        ctx.data_mut(|d| d.insert_temp(id, section));
         if save {
             s.proxy.address = s.proxy.address.trim().into();
             match data::save_settings(&s) {
@@ -181,10 +229,87 @@ impl App {
                     theme::apply(ctx, &s.theme);
                     self.settings = s;
                 }
-                Err(e) => self.alert = Some(format!("Failed saving settings: {e}")),
+                Err(e) => {
+                    self.alert = Some(format!("Failed saving settings: {e}"));
+                    self.settings_draft = Some(s);
+                }
             }
-        } else if open && !cancel {
+        } else if !close {
             self.settings_draft = Some(s);
+        }
+    }
+
+    /// Account changes are saved as soon as they are made.
+    fn accounts_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.label(RichText::new("The first account is used unless an instance picks another.").color(p.muted));
+        let (mut default, mut remove) = (None, None);
+        egui::Grid::new("accounts").num_columns(4).striped(true).min_col_width(120.0).show(ui, |ui| {
+            for (i, a) in self.accounts.iter().enumerate() {
+                ui.label(&a.username);
+                ui.label(RichText::new(if i == 0 { "Offline, default" } else { "Offline" }).color(p.muted));
+                if ui.add_enabled(i > 0, egui::Button::new("Make default")).clicked() {
+                    default = Some(i);
+                }
+                if ui.button(RichText::new("Remove").color(p.danger)).clicked() {
+                    remove = Some(i);
+                }
+                ui.end_row();
+            }
+        });
+        if default.is_some() || remove.is_some() {
+            if let Some(i) = default {
+                self.accounts[..=i].rotate_right(1);
+            }
+            if let Some(i) = remove {
+                self.accounts.remove(i);
+            }
+            if let Err(e) = data::save_accounts(&self.accounts) {
+                self.alert = Some(e.to_string());
+            }
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let field = ui.add(egui::TextEdit::singleline(&mut self.new_account).hint_text("Offline username (max 16 chars)"));
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button("Add offline account").clicked() || enter {
+                match data::add_offline(&mut self.accounts, &self.new_account) {
+                    Ok(()) => self.new_account.clear(),
+                    Err(e) => self.alert = Some(e),
+                }
+            }
+        });
+        ui.label(RichText::new("Offline accounts only work on servers with online-mode=false. Microsoft login is not supported yet.").color(p.muted).small());
+    }
+
+    fn updates_section(&mut self, ui: &mut egui::Ui, p: &Palette, s: &mut Settings) {
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
+            egui::Image::new(&self.logo).paint_at(ui, rect);
+            ui.label(RichText::new(format!("GreenLauncher {}", update::CURRENT)).strong().size(16.0));
+        });
+        ui.checkbox(&mut s.check_updates, "Check for updates when the launcher starts");
+        ui.add_space(6.0);
+        let idle = !matches!(self.updates.state, UpdateState::Checking | UpdateState::Installing(_));
+        if ui.add_enabled(idle, egui::Button::new("Check for updates now")).clicked() {
+            self.check_for_updates(true);
+        }
+        match &self.updates.state {
+            UpdateState::Checking => {
+                ui.spinner();
+            }
+            UpdateState::UpToDate => {
+                ui.label("You have the latest version.");
+            }
+            UpdateState::Available(release) => {
+                ui.label(format!("Version {} is available.", release.version));
+                if ui.button("Show update").clicked() {
+                    self.updates.prompt = true;
+                }
+            }
+            UpdateState::Failed(e) => {
+                ui.label(RichText::new(e).color(p.danger));
+            }
+            UpdateState::Idle | UpdateState::Installing(_) => {}
         }
     }
 
@@ -223,12 +348,6 @@ impl App {
 }
 
 fn general_section(ui: &mut egui::Ui, s: &mut Settings) {
-    ui.horizontal(|ui| {
-        ui.label("Appearance:");
-        ui.radio_value(&mut s.theme, "dark".to_string(), "OLED");
-        ui.radio_value(&mut s.theme, "graphite".to_string(), "Graphite");
-        ui.radio_value(&mut s.theme, "light".to_string(), "Light");
-    });
     ui.checkbox(&mut s.start_minimized, "Start the launcher minimized");
     ui.add_space(6.0);
     let mut b = s.behaviour();
@@ -239,8 +358,11 @@ fn general_section(ui: &mut egui::Ui, s: &mut Settings) {
     s.show_console_on_crash = b.show_console_on_crash;
 }
 
-fn game_section(ui: &mut egui::Ui, s: &mut Settings) {
-    window_fields(ui, &mut s.window);
+fn appearance_section(ui: &mut egui::Ui, s: &mut Settings) {
+    ui.label("Theme");
+    ui.radio_value(&mut s.theme, "dark".to_string(), "OLED (true black)");
+    ui.radio_value(&mut s.theme, "graphite".to_string(), "Graphite");
+    ui.radio_value(&mut s.theme, "light".to_string(), "Light");
 }
 
 fn java_section(ui: &mut egui::Ui, s: &mut Settings) {
@@ -258,8 +380,7 @@ fn java_section(ui: &mut egui::Ui, s: &mut Settings) {
     });
 }
 
-fn network_section(ui: &mut egui::Ui, s: &mut Settings) {
-    ui.label("Proxy");
+fn proxy_section(ui: &mut egui::Ui, s: &mut Settings) {
     ui.horizontal(|ui| {
         for (kind, label) in [(ProxyType::System, "System default"), (ProxyType::None, "None"), (ProxyType::Socks5, "SOCKS5"), (ProxyType::Http, "HTTP")] {
             ui.radio_value(&mut s.proxy.kind, kind, label);

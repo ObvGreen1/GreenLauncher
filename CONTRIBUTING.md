@@ -48,6 +48,8 @@ The launcher is written in Rust with [egui](https://github.com/emilk/egui).
 | `src/launch.rs` | Launching and desktop shortcuts |
 | `src/modrinth.rs` | Modrinth search and install |
 | `src/net.rs` | HTTP and proxy support |
+| `src/update.rs` | In-app updates from GitHub releases |
+| `assets/` | App icon and the script that draws it |
 
 `src/main/`, `src/test/` and the Gradle files are left over from the earlier Java version. New work goes into the Rust code.
 

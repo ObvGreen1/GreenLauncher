@@ -1,6 +1,6 @@
 [package]
 name = "greenlauncher"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 license = "MIT"
 
@@ -20,6 +20,10 @@ uuid = { version = "1", features = ["v4"] }
 rfd = "0.15"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 flate2 = "1"
+sha2 = "0.10"
+
+[build-dependencies]
+winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"

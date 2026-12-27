@@ -9,9 +9,22 @@ mod modrinth;
 mod net;
 mod theme;
 mod ui;
+mod update;
 mod widgets;
 
+/// The icon for every window and the taskbar; `assets/make-icon.ps1` draws it.
+pub fn app_icon() -> std::sync::Arc<eframe::egui::IconData> {
+    static ICON: std::sync::OnceLock<std::sync::Arc<eframe::egui::IconData>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        let image = image::load_from_memory(include_bytes!("../assets/icon.png")).expect("bundled icon").to_rgba8();
+        let (width, height) = image.dimensions();
+        std::sync::Arc::new(eframe::egui::IconData { rgba: image.into_raw(), width, height })
+    })
+    .clone()
+}
+
 fn main() -> eframe::Result {
+    update::clean_up();
     if let Err(e) = location::init() {
         eprintln!("GreenLauncher: {e}");
     }
@@ -30,6 +43,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("GreenLauncher")
+            .with_icon(app_icon())
             .with_inner_size([1000.0, 640.0])
             .with_min_inner_size([820.0, 520.0]),
         ..Default::default()
