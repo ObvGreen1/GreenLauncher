@@ -916,14 +916,41 @@ impl App {
 
     }
 
+    /// An error or notice that must be acknowledged: it covers the window it is drawn in,
+    /// and every open window draws it.
     fn alert_dialog(&mut self, ctx: &egui::Context) {
-        if let Some(message) = self.alert.clone() {
-            modal("GreenLauncher", [360.0, 100.0]).order(egui::Order::Foreground).show(ctx, |ui| {
-                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| ui.label(&message));
-                if ui.button("OK").clicked() {
-                    self.alert = None;
-                }
+        let Some(message) = self.alert.clone() else { return };
+        let p = theme::palette();
+        // Nothing behind the box may keep the keyboard.
+        ctx.memory_mut(|m| {
+            if let Some(focused) = m.focused() {
+                m.surrender_focus(focused);
+            }
+        });
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("alert-blocker")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+            ui.allocate_response(screen.size(), Sense::click_and_drag());
+            ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha(170));
+        });
+        let mut ok = ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape));
+        egui::Window::new("GreenLauncher")
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width((screen.width() - 80.0).min(440.0));
+                egui::ScrollArea::vertical().max_height((screen.height() - 200.0).max(80.0)).show(ui, |ui| {
+                    ui.add(egui::Label::new(&message).wrap());
+                });
+                ui.add_space(8.0);
+                ui.vertical_centered(|ui| {
+                    let button = egui::Button::new(RichText::new("I understand").color(p.ink).strong()).fill(p.accent);
+                    ok |= ui.add(button).clicked();
+                });
             });
+        if ok {
+            self.alert = None;
         }
     }
 
@@ -975,6 +1002,7 @@ impl App {
                 let height = ui.available_height();
                 log_view(ui, &self.console.text, height, &p);
             });
+            self.alert_dialog(ctx);
             if ctx.input(|i| i.viewport().close_requested()) {
                 self.console.open = false;
             }
@@ -1033,6 +1061,7 @@ impl eframe::App for App {
 
         if self.location_error.is_some() {
             self.recovery_dialog(ctx);
+            self.alert_dialog(ctx);
             return;
         }
         if self.location_busy {
@@ -1072,8 +1101,8 @@ impl eframe::App for App {
         if self.settings_draft.is_none() {
             self.location_dialog(ctx);
             self.update_prompt(ctx);
-            self.alert_dialog(ctx);
         }
+        self.alert_dialog(ctx);
         self.console_window(ctx);
         // Picks up playtime saved by running games.
         if !self.running.is_empty() {

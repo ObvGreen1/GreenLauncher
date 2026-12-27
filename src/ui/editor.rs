@@ -283,7 +283,7 @@ impl App {
                         let launch = egui::Button::new(RichText::new("▶  Launch").color(p.ink).strong()).fill(p.accent);
                         if ui.add_enabled(!d.busy, launch).clicked() {
                             if self.accounts.is_empty() {
-                                d.status = "Add an account in the main window first.".into();
+                                self.alert = Some("Add an account first, under Settings > Accounts.".into());
                             } else {
                                 self.launch(&inst.id);
                             }
@@ -342,6 +342,7 @@ impl App {
             }
         });
         self.editor_popups(ctx, d, inst);
+        self.alert_dialog(ctx);
         close
     }
 
@@ -385,7 +386,10 @@ impl App {
                 if let Some(d) = app.edit.as_mut() {
                     d.busy = false;
                     d.invalidate();
-                    d.status = result.unwrap_or_else(|e| format!("Failed: {e}"));
+                    d.status = result.unwrap_or_else(|e| {
+                        app.alert = Some(e);
+                        String::new()
+                    });
                 }
             })
         });
@@ -487,7 +491,7 @@ impl App {
                                 d.items[i].path = path;
                                 d.items[i].enabled = enabled;
                             }
-                            Err(e) => d.status = e,
+                            Err(e) => self.alert = Some(e),
                         }
                     }
                     let icon = egui::Rect::from_center_size(column(row, 1).center(), egui::vec2(30.0, 30.0));
@@ -711,7 +715,8 @@ impl App {
 
     fn open_or_report(&mut self, d: &mut Editor, path: PathBuf) {
         if let Err(e) = open_folder(path) {
-            d.status = format!("Could not open folder: {e}");
+            self.alert = Some(format!("Could not open folder: {e}"));
+            d.status.clear();
         }
     }
 
