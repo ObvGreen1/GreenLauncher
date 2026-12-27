@@ -162,6 +162,51 @@ pub fn ensure_links(inst: &Instance) -> Result<(), String> {
     Ok(())
 }
 
+/// `picked` itself, or the folder called `name` inside it or inside its game folder.
+pub fn source_folder(picked: &Path, name: &str) -> PathBuf {
+    ["", "minecraft", ".minecraft"].iter().map(|game| picked.join(game).join(name)).find(|p| p.is_dir()).unwrap_or_else(|| picked.to_path_buf())
+}
+
+/// The `config` folder that belongs to a `mods` folder.
+pub fn config_beside(mods: &Path) -> Option<PathBuf> {
+    let is_mods = mods.file_name().is_some_and(|n| n.eq_ignore_ascii_case("mods"));
+    Some(mods.parent()?.join("config")).filter(|c| is_mods && c.is_dir())
+}
+
+/// Copies config files over, keeping existing ones unless `replace`, in which case the
+/// whole folder is backed up first. Returns how many files were written.
+pub fn import_config(from: &Path, to: &Path, replace: bool) -> io::Result<usize> {
+    fn merge(from: &Path, to: &Path, replace: bool) -> io::Result<usize> {
+        fs::create_dir_all(to)?;
+        let mut written = 0;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            let (source, target) = (entry.path(), to.join(entry.file_name()));
+            if is_link(&source) || is_link(&target) {
+                continue;
+            }
+            if source.is_dir() {
+                written += merge(&source, &target, replace)?;
+            } else if replace || !target.exists() {
+                fs::copy(&source, &target)?;
+                written += 1;
+            }
+        }
+        Ok(written)
+    }
+    fs::create_dir_all(to)?;
+    let (source, target) = (resolve(from)?, resolve(to)?);
+    if source.starts_with(&target) || target.starts_with(&source) {
+        return Err(invalid("That config folder is this instance's own."));
+    }
+    if replace && fs::read_dir(to)?.next().is_some() {
+        let mut backup = to.as_os_str().to_owned();
+        backup.push(format!(".backup-{}", crate::cache::millis()));
+        merge(to, Path::new(&backup), false)?;
+    }
+    merge(from, to, replace)
+}
+
 fn copy_entry(from: &Path, to: &Path) -> io::Result<()> {
     if is_link(from) {
         // Links could lead anywhere, including back into the folder being copied.
@@ -264,6 +309,30 @@ mod tests {
         choose(&mut inst, "mods", &shared).unwrap();
         fs::rename(&shared, root.join("unplugged")).unwrap();
         assert!(ensure_links(&inst).unwrap_err().contains("missing"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn config_comes_with_mods_without_losing_settings() {
+        let (root, inst, shared) = setup("config");
+        let other = shared.join("minecraft");
+        fs::create_dir_all(other.join("mods")).unwrap();
+        fs::create_dir_all(other.join("config/sodium")).unwrap();
+        fs::write(other.join("config/sodium/a.json"), b"theirs").unwrap();
+        fs::write(other.join("config/b.toml"), b"theirs").unwrap();
+        let mods = source_folder(&shared, "mods");
+        assert_eq!(mods, other.join("mods"));
+        let config = config_beside(&mods).unwrap();
+        let mine = inst.minecraft_dir().join("config");
+        fs::create_dir_all(&mine).unwrap();
+        fs::write(mine.join("b.toml"), b"mine").unwrap();
+
+        assert_eq!(import_config(&config, &mine, false).unwrap(), 1);
+        assert_eq!(fs::read(mine.join("b.toml")).unwrap(), b"mine");
+        assert_eq!(import_config(&config, &mine, true).unwrap(), 2);
+        assert_eq!(fs::read(mine.join("b.toml")).unwrap(), b"theirs");
+        let backup = fs::read_dir(inst.minecraft_dir()).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("config.backup-")).unwrap();
+        assert_eq!(fs::read(backup.path().join("b.toml")).unwrap(), b"mine");
         fs::remove_dir_all(root).unwrap();
     }
 

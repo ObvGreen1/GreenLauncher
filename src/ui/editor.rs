@@ -78,6 +78,12 @@ struct ChangeVersion {
     list: Option<Result<Vec<Version>, String>>,
 }
 
+struct ImportQuestion {
+    mods: PathBuf,
+    config: PathBuf,
+    replace: bool,
+}
+
 pub struct Editor {
     pub id: String,
     page: Page,
@@ -94,6 +100,8 @@ pub struct Editor {
     change: Option<ChangeVersion>,
     /// Files or folders waiting for a delete confirmation.
     delete: Vec<PathBuf>,
+    /// Mods being imported that have a config folder beside them.
+    import_question: Option<ImportQuestion>,
     components: Option<Vec<(String, String)>>,
     fabric_version: String,
     forge_version: String,
@@ -122,6 +130,7 @@ impl Editor {
             browser: None,
             change: None,
             delete: Vec::new(),
+            import_question: None,
             components: None,
             fabric_version: String::new(),
             forge_version: String::new(),
@@ -651,13 +660,52 @@ impl App {
         let missing = custom.as_ref().is_some_and(|dir| !dir.is_dir());
         let import = ui.add_enabled(idle && !missing, egui::Button::new("Import folder..."));
         if import.on_hover_text("Copy everything inside a folder into this one").clicked() {
-            if let Some(from) = rfd::FileDialog::new().pick_folder() {
-                let to = inst.folder(name);
-                self.editor_task(d, "Importing...", move || {
-                    let (added, skipped) = folders::import(&from, &to).map_err(|e| e.to_string())?;
-                    Ok(format!("Imported {added} item(s), skipped {skipped} already present."))
-                });
+            if let Some(picked) = rfd::FileDialog::new().pick_folder() {
+                // Picking a whole instance folder means the matching folder inside it.
+                let from = folders::source_folder(&picked, name);
+                match folders::config_beside(&from).filter(|_| name == "mods") {
+                    Some(config) => d.import_question = Some(ImportQuestion { mods: from, config, replace: false }),
+                    None => self.import_folder(d, inst, name, from, None),
+                }
             }
+        }
+    }
+
+    /// Copies a folder in; `config` also brings mod settings, replacing existing ones if true.
+    fn import_folder(&mut self, d: &mut Editor, inst: &Instance, name: &str, from: PathBuf, config: Option<(PathBuf, bool)>) {
+        let (to, own_config) = (inst.folder(name), inst.minecraft_dir().join("config"));
+        self.editor_task(d, "Importing...", move || {
+            let (added, skipped) = folders::import(&from, &to).map_err(|e| e.to_string())?;
+            let mut done = format!("Imported {added} item(s), skipped {skipped} already present.");
+            if let Some((config, replace)) = config {
+                let files = folders::import_config(&config, &own_config, replace).map_err(|e| format!("Mods imported, but not the config: {e}"))?;
+                done += &format!(" Copied {files} config file(s).");
+            }
+            Ok(done)
+        });
+    }
+
+    fn import_question(&mut self, ctx: &egui::Context, d: &mut Editor, inst: &Instance) {
+        let Some(mut q) = d.import_question.take() else { return };
+        let mut open = true;
+        let mut answer = None;
+        super::modal("Import config too?", [420.0, 150.0]).default_pos([540.0, 320.0]).open(&mut open).resizable(false).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label("These mods have a config folder with their settings. Do you want it as well?");
+            ui.checkbox(&mut q.replace, "Replace settings I already have (a backup is kept)");
+            ui.horizontal(|ui| {
+                if ui.button("Mods and config").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Mods only").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        match answer {
+            Some(with_config) => self.import_folder(d, inst, "mods", q.mods, with_config.then_some((q.config, q.replace))),
+            None if open => d.import_question = Some(q),
+            None => {}
         }
     }
 
@@ -668,6 +716,7 @@ impl App {
     }
 
     fn editor_popups(&mut self, ctx: &egui::Context, d: &mut Editor, inst: &Instance) {
+        self.import_question(ctx, d, inst);
         if !d.delete.is_empty() {
             let (mut ok, mut cancel) = (false, false);
             super::modal("Confirm delete", [380.0, 120.0]).default_pos([540.0, 320.0]).show(ctx, |ui| {
