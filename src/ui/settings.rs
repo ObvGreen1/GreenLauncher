@@ -140,6 +140,8 @@ impl App {
         super::modal("Settings", [640.0, 440.0]).open(&mut open).resizable(false).show(ctx, |ui| {
             ui.set_width(640.0);
             ui.horizontal_top(|ui| {
+                // The vertical separator takes all the height it is offered.
+                ui.set_max_height(400.0);
                 ui.vertical(|ui| {
                     ui.set_width(120.0);
                     for (i, name) in SECTIONS.iter().enumerate() {
