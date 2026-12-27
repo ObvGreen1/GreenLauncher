@@ -51,7 +51,7 @@ The launcher is written in Rust with [egui](https://github.com/emilk/egui).
 | `src/update.rs` | In-app updates from GitHub releases |
 | `assets/` | App icon and the script that draws it |
 
-`src/main/`, `src/test/` and the Gradle files are left over from the earlier Java version. New work goes into the Rust code.
+`src/main/`, `src/test/` and the Gradle files are left over from the earlier Java version. They are ignored by git and are not part of the repository; new work goes into the Rust code.
 
 ## Pull requests
 

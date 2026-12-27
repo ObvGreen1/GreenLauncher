@@ -1,21 +1,34 @@
 # Rust build output
 /target/
 
-# Gradle
+# Leftovers from the Java version — kept locally, not in the repo
+/src/main/
+/src/test/
+/build.gradle.kts
+/settings.gradle.kts
+/gradle/
+/gradlew
+/gradlew.bat
 .gradle/
 build/
-!gradle/wrapper/gradle-wrapper.jar
 .kotlin/
 
-# jpackage output (GreenLauncher.exe, app-image folder, zips)
+# jpackage / release output (GreenLauncher.exe, app-image folder, zips)
 /dist/
+/*.zip
+/GreenLauncher.exe
 
 # Local launcher data — never belongs in the repo
 *.log
+logs/
 accounts.json
 settings.json
+location.json
 instances/
 runtimes/
+
+# Local scratch scripts
+/*.ps1
 
 # IDEs
 .idea/
