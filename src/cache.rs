@@ -12,6 +12,10 @@ pub fn millis() -> u64 {
 }
 
 pub fn dir() -> PathBuf {
+    // Tests must never read or write the real launcher folder.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("greenlauncher-test-cache-{}", std::process::id()));
+    }
     data::launcher_dir().join("cache")
 }
 
