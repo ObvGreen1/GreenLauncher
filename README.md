@@ -15,7 +15,8 @@ Not affiliated with Mojang or Microsoft. Minecraft is a trademark of Mojang AB.
 - Per-instance memory, Java, window, account, auto-join server, commands and environment variables
 - Automatic Java runtime download
 - Offline accounts
-- OLED, Graphite and Light themes
+- OLED, Graphite and Light themes, custom accent and background colours, and three icon styles
+- Built-in or custom instance icons, and instance renaming
 - SOCKS5 / HTTP proxy support
 - Desktop shortcuts that launch an instance directly
 - One-click updates from inside the launcher

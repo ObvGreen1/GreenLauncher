@@ -1,13 +1,14 @@
 //! The launcher settings window and the per-instance settings page.
 
+use super::looks::face_button;
 use super::updates::UpdateState;
 use super::{open_folder, App, LocationConfirm};
-use crate::data::{self, Behaviour, Commands, GameWindow, Instance, Loader, Memory, ProxyType, Settings, SortBy};
+use crate::data::{self, Behaviour, Commands, GameWindow, IconStyle, Instance, Loader, Memory, ProxyType, Settings, SortBy, TileSize};
 use crate::location;
 use crate::net;
 use crate::theme::{self, Palette};
 use crate::update;
-use crate::widgets::{self, Icon};
+use crate::widgets::{self, Face, Icon};
 use eframe::egui::{self, RichText};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -179,7 +180,7 @@ impl App {
             .with_min_inner_size([760.0, 480.0]);
         let (mut save, mut close) = (false, false);
         ctx.show_viewport_immediate(viewport(), builder, |ctx, _| {
-            let p = theme::palette(&self.settings.theme);
+            let p = theme::palette();
             let frame = egui::Frame::none().fill(p.background).inner_margin(egui::Margin::same(10.0));
             egui::TopBottomPanel::bottom("settings-bar").frame(frame).show(ctx, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -221,12 +222,23 @@ impl App {
             self.alert_dialog(ctx);
             close |= ctx.input(|i| i.viewport().close_requested());
         });
+        // Appearance changes are previewed at once and undone if not saved.
+        let appearance = |x: &Settings| (x.theme.clone(), x.accent.clone(), x.background.clone(), x.icon_style);
+        if !save {
+            let shown = if close { &self.settings } else { &s };
+            let key = egui::Id::new("appearance-shown");
+            if ctx.data(|d| d.get_temp::<(String, String, String, IconStyle)>(key)) != Some(appearance(shown)) {
+                theme::apply(ctx, shown);
+                ctx.data_mut(|d| d.insert_temp(key, appearance(shown)));
+            }
+        }
         if save {
+            ctx.data_mut(|d| d.remove::<(String, String, String, IconStyle)>(egui::Id::new("appearance-shown")));
             s.proxy.address = s.proxy.address.trim().into();
             match data::save_settings(&s) {
                 Ok(()) => {
                     net::configure(&s.proxy);
-                    theme::apply(ctx, &s.theme);
+                    theme::apply(ctx, &s);
                     ctx.set_zoom_factor(s.zoom());
                     self.settings = s;
                 }
@@ -378,19 +390,80 @@ fn general_section(ui: &mut egui::Ui, s: &mut Settings) {
     s.show_console_on_crash = b.show_console_on_crash;
 }
 
+/// A colour that is either the theme's own (empty) or picked by the user.
+fn custom_color(ui: &mut egui::Ui, label: &str, value: &mut String, fallback: egui::Color32) {
+    ui.horizontal(|ui| {
+        let mut color = theme::parse_hex(value).unwrap_or(fallback);
+        if ui.color_edit_button_srgba(&mut color).changed() {
+            *value = theme::to_hex(color);
+        }
+        ui.label(label);
+        if !value.is_empty() && ui.button("Reset").clicked() {
+            value.clear();
+        }
+    });
+}
+
 fn appearance_section(ui: &mut egui::Ui, s: &mut Settings) {
-    ui.label("Theme");
-    ui.radio_value(&mut s.theme, "dark".to_string(), "OLED (true black)");
-    ui.radio_value(&mut s.theme, "graphite".to_string(), "Graphite");
-    ui.radio_value(&mut s.theme, "light".to_string(), "Light");
+    let p = theme::palette();
+    ui.label(RichText::new("Theme").strong());
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut s.theme, "dark".to_string(), "OLED (true black)");
+        ui.radio_value(&mut s.theme, "graphite".to_string(), "Graphite");
+        ui.radio_value(&mut s.theme, "light".to_string(), "Light");
+    });
     ui.add_space(10.0);
-    ui.label("Interface scale (applies when saved)");
+
+    ui.label(RichText::new("Accent colour").strong());
+    ui.horizontal_wrapped(|ui| {
+        for (name, hex) in theme::ACCENTS {
+            let color = theme::parse_hex(hex).unwrap_or(p.accent);
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
+            response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, s.accent == hex, name));
+            ui.painter().circle_filled(rect.center(), 11.0, color);
+            if s.accent == hex {
+                ui.painter().circle_stroke(rect.center(), 14.0, egui::Stroke::new(2.0_f32, p.text));
+            }
+            if response.on_hover_text(name).clicked() {
+                s.accent = hex.to_string();
+            }
+        }
+    });
+    custom_color(ui, "Custom accent", &mut s.accent, p.accent);
+    custom_color(ui, "Custom background", &mut s.background, p.background);
+    ui.add_space(10.0);
+
+    ui.label(RichText::new("Icon style").strong());
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut s.icon_style, IconStyle::Outline, "Outline");
+        ui.radio_value(&mut s.icon_style, IconStyle::Tiles, "Colourful tiles");
+        ui.radio_value(&mut s.icon_style, IconStyle::Mono, "Monochrome");
+    });
+    ui.add_space(10.0);
+
+    ui.label(RichText::new("Instance grid").strong());
+    ui.horizontal(|ui| {
+        ui.label("Icon size:");
+        ui.radio_value(&mut s.tile_size, TileSize::Small, "Small");
+        ui.radio_value(&mut s.tile_size, TileSize::Medium, "Medium");
+        ui.radio_value(&mut s.tile_size, TileSize::Large, "Large");
+    });
+    ui.label("Icon for instances without their own:");
+    ui.horizontal_wrapped(|ui| {
+        for name in std::iter::once("grass").chain(widgets::ART.iter().map(|a| a.0)).chain(["letter"]) {
+            if face_button(ui, &Face::named(name, "Ab"), name, s.default_icon == name) {
+                s.default_icon = name.to_string();
+            }
+        }
+    });
+    ui.add_space(10.0);
+
+    ui.label(RichText::new("Interface scale (applies when saved)").strong());
     let mut percent = (s.zoom() * 100.0).round();
     if ui.add(egui::Slider::new(&mut percent, 80.0..=150.0).step_by(5.0).suffix("%")).changed() {
         s.ui_scale = percent / 100.0;
     }
 }
-
 fn java_section(ui: &mut egui::Ui, s: &mut Settings) {
     memory_fields(ui, &mut s.min_memory_mb, &mut s.memory_mb);
     ui.label("Java arguments:");

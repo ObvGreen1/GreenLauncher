@@ -180,7 +180,7 @@ impl App {
 
     /// Draws the screen; returns false once it should be closed.
     pub(super) fn browser_ui(&mut self, ctx: &egui::Context, d: &mut Editor, inst: &Instance, b: &mut Browser) -> bool {
-        let p = crate::theme::palette(&self.settings.theme);
+        let p = crate::theme::palette();
         if !b.started {
             self.browser_search(&d.id, b, false);
         }
@@ -372,7 +372,7 @@ impl App {
 
     /// Confirmation list. Returns true once the download has started.
     fn review(&mut self, ctx: &egui::Context, d: &mut Editor, inst: &Instance, b: &mut Browser) -> bool {
-        let p = crate::theme::palette(&self.settings.theme);
+        let p = crate::theme::palette();
         let (mut open, mut download, mut back) = (true, false, false);
         super::modal("Review and confirm", [520.0, 380.0]).default_pos([540.0, 320.0]).open(&mut open).show(ctx, |ui| {
             match &b.plan {

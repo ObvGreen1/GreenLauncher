@@ -88,7 +88,7 @@ impl App {
         if !self.updates.prompt {
             return;
         }
-        let p = theme::palette(&self.settings.theme);
+        let p = theme::palette();
         let (release, progress) = match &self.updates.state {
             UpdateState::Available(release) => (Some(release.clone()), None),
             UpdateState::Installing(progress) => (None, Some(*progress.lock().unwrap())),

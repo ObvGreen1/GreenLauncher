@@ -139,6 +139,26 @@ pub enum SortBy {
     Playtime,
 }
 
+/// How the toolbar and sidebar icons are drawn.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum IconStyle {
+    #[default]
+    Outline,
+    Tiles,
+    Mono,
+}
+
+/// Size of the squares in the instance grid.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum TileSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -167,6 +187,13 @@ pub struct Settings {
     pub ui_scale: f32,
     pub show_playtime: bool,
     pub default_loader: Loader,
+    /// `#rrggbb`, or empty for the theme's own colour.
+    pub accent: String,
+    pub background: String,
+    pub icon_style: IconStyle,
+    pub tile_size: TileSize,
+    /// Icon of instances that have none of their own.
+    pub default_icon: String,
 }
 
 impl Settings {
@@ -235,6 +262,11 @@ impl Default for Settings {
             ui_scale: 1.0,
             show_playtime: true,
             default_loader: Loader::None,
+            accent: String::new(),
+            background: String::new(),
+            icon_style: IconStyle::Outline,
+            tile_size: TileSize::Medium,
+            default_icon: "grass".into(),
         }
     }
 }
@@ -430,6 +462,8 @@ pub struct Instance {
     pub last_played: u64,
     pub overrides: Overrides,
     pub notes: String,
+    /// A built-in icon name, `letter`, `file:<name>` in the instance folder, or empty.
+    pub icon: String,
     /// Where this instance was loaded from; not stored in instance.json.
     #[serde(skip)]
     pub path: PathBuf,
@@ -447,6 +481,34 @@ impl Instance {
         }
         let instances = instances_dir();
         instances.join(unique_folder_name(&instances, &self.name))
+    }
+
+    /// Changes the name and moves the folder to match. The id, and so shortcuts, stay.
+    pub fn rename(&mut self, name: &str) -> io::Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "The name cannot be empty"));
+        }
+        let old = self.path.clone();
+        let parent = old.parent().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Instance has no folder"))?;
+        let wanted = sanitize_folder_name(name);
+        let current = old.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        // A change of capitals only must not count as a clash with itself.
+        let folder = if wanted.to_lowercase() == current.to_lowercase() { wanted } else { unique_folder_name(parent, name) };
+        let target = parent.join(folder);
+        if target != old {
+            fs::rename(&old, &target)?;
+        }
+        let previous = std::mem::replace(&mut self.name, name.to_string());
+        self.path = target.clone();
+        if let Err(e) = self.save() {
+            self.name = previous;
+            if target != old && fs::rename(&target, &old).is_ok() {
+                self.path = old;
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Reserves a fresh folder for a new instance before saving or downloading.
@@ -714,6 +776,22 @@ mod tests {
         assert!(loaded.iter().any(|i| i.id == id2));
         migrate_uuid_folders(dir);
         assert_eq!(load_instances_in(dir).len(), 2);
+    }
+
+    #[test]
+    fn renaming_moves_the_folder_without_clashing() {
+        let tmp = temp("rename");
+        let root: &Path = &tmp.0;
+        write_instance(&root.join("A"), "A");
+        write_instance(&root.join("Taken"), "Taken");
+        let mut a = load_instances_in(root).into_iter().find(|i| i.name == "A").unwrap();
+        let id = a.id.clone();
+        a.rename("a").unwrap();
+        assert_eq!(a.path.file_name().unwrap(), "a");
+        a.rename("taken").unwrap();
+        assert_eq!((a.name.as_str(), a.id.as_str()), ("taken", id.as_str()));
+        assert!(a.path.join("instance.json").is_file() && a.path != root.join("Taken"));
+        assert!(a.rename("  ").is_err());
     }
 
     #[test]

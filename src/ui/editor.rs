@@ -251,7 +251,7 @@ impl App {
 
     /// Returns true when the window should close.
     fn editor_ui(&mut self, ctx: &egui::Context, d: &mut Editor, inst: &Instance) -> bool {
-        let p = crate::theme::palette(&self.settings.theme);
+        let p = crate::theme::palette();
         if let Some(mut browser) = d.browser.take() {
             if self.browser_ui(ctx, d, inst, &mut browser) {
                 d.browser = Some(browser);

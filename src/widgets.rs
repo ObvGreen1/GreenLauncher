@@ -1,10 +1,81 @@
 //! Painted widgets for the main window: pixel icons, instance tiles, toolbar buttons
 //! and group headers. Everything is drawn at runtime, so there are no image assets.
 
-use crate::theme::Palette;
+use crate::data::IconStyle;
+use crate::theme::{self, Palette};
 use eframe::egui::{self, text::LayoutJob, Align, Color32, FontId, Rect, Response, Rounding, Sense, Stroke};
 
-pub const TILE: egui::Vec2 = egui::vec2(112.0, 108.0);
+/// Built-in instance icons: name, the three colours of its art, and the art itself.
+/// In the art `a`, `b` and `c` pick a colour and `.` is left empty.
+pub const ART: [(&str, [u32; 3], [&str; 8]); 11] = [
+    ("dirt", [0x865c3c, 0x6b472e, 0x9c7450], ["aaabaaca", "abaaaaaa", "aaaacaba", "caaaaaaa", "aaabaaac", "aacaaaaa", "abaaacaa", "aaaabaab"]),
+    ("stone", [0x8b8f93, 0x6f7377, 0xa4a8ac], ["aabaaacc", "aaaacaaa", "bbaaaaba", "aaacaaaa", "acaaabba", "aaabaaaa", "baaaaaca", "aacaabaa"]),
+    ("brick", [0xb0533c, 0xc9c2b8, 0x8f3f2e], ["aaabaaaa", "accbacca", "bbbbbbbb", "aaaaaaba", "ccaaacba", "bbbbbbbb", "aabaaaac", "accbacca"]),
+    ("wood", [0xa9824f, 0x7d5d35, 0xc29b64], ["aaaaaaaa", "ccaaccca", "bbbbbbbb", "aaaaaaaa", "accccaac", "bbbbbbbb", "aaaaaaaa", "caaccaaa"]),
+    ("water", [0x2f6fd6, 0x2457ad, 0x6aa2f0], ["aaaaaaaa", "accaaaaa", "aaaaacca", "bbaaaaaa", "aaaaaaaa", "aaaccaab", "abbaaaaa", "aaaaaaaa"]),
+    ("lava", [0xe8681a, 0xb8360f, 0xffc233], ["abaaaaca", "aaacaaab", "bbaccaaa", "aaaaaaba", "acabbaaa", "aaaaaacc", "caaaaaaa", "aabaccab"]),
+    ("diamond", [0x46d3d0, 0x2a9aa0, 0xbdf7f4], ["........", "..bbbb..", ".bccaab.", "bcaaaaab", ".baaaab.", "..baab..", "...bb...", "........"]),
+    ("emerald", [0x2fc063, 0x1c8444, 0xa4f0bf], ["...bb...", "..bcab..", ".bcaaab.", ".bcaaab.", ".baaaab.", ".baaaab.", "..baab..", "...bb..."]),
+    ("gold", [0xf2c230, 0xb8860b, 0xffe78a], ["........", "........", "..bbbbb.", ".bcccab.", "bcaaaab.", "baaaabb.", "bbbbbb..", "........"]),
+    ("sword", [0xc9d2d8, 0x6e7a82, 0x8a5a2b], ["......ba", ".....baa", "....baa.", "b..baa..", ".bbaa...", "..bb....", ".cbbb...", "cc......"]),
+    ("heart", [0xe8414b, 0x9e1f2a, 0xffa0a6], ["........", ".bb..bb.", "bccbbaab", "bcaaaaab", "baaaaaab", ".baaaab.", "..baab..", "...bb..."]),
+];
+
+/// What an instance looks like in the grid and side panel.
+pub enum Face {
+    Grass,
+    Art(usize),
+    /// First characters of the name on a colour derived from it.
+    Letter(String),
+    Image(egui::TextureHandle),
+}
+
+fn rgb(value: u32) -> Color32 {
+    Color32::from_rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
+}
+
+impl Face {
+    /// A built-in face by name; unknown names get the default block.
+    pub fn named(icon: &str, name: &str) -> Face {
+        if icon == "letter" {
+            return Face::Letter(name.to_string());
+        }
+        ART.iter().position(|a| a.0 == icon).map_or(Face::Grass, Face::Art)
+    }
+
+    pub fn paint(&self, painter: &egui::Painter, rect: Rect) {
+        match self {
+            Face::Grass => block_icon(painter, rect),
+            Face::Art(index) => {
+                let (_, colors, art) = &ART[*index];
+                let cell = rect.size() / 8.0;
+                for (y, row) in art.iter().enumerate() {
+                    for (x, key) in row.chars().enumerate() {
+                        let color = match key {
+                            'a' => rgb(colors[0]),
+                            'b' => rgb(colors[1]),
+                            'c' => rgb(colors[2]),
+                            _ => continue,
+                        };
+                        let min = rect.min + egui::vec2(x as f32 * cell.x, y as f32 * cell.y);
+                        painter.rect_filled(Rect::from_min_size(min, cell), Rounding::ZERO, color);
+                    }
+                }
+            }
+            Face::Letter(name) => {
+                let hue = name.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b))) % 360;
+                let fill: Color32 = egui::ecolor::Hsva::new(hue as f32 / 360.0, 0.55, 0.6, 1.0).into();
+                painter.rect_filled(rect, Rounding::same(rect.width() / 5.0), fill);
+                let text: String = name.chars().filter(|c| c.is_alphanumeric()).take(2).flat_map(char::to_uppercase).collect();
+                painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, FontId::proportional(rect.height() * 0.4), Color32::WHITE);
+            }
+            Face::Image(texture) => {
+                let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                painter.image(texture.id(), rect, uv, Color32::WHITE);
+            }
+        }
+    }
+}
 
 const BLOCK: [&str; 8] = [
     "GgGGgGGg",
@@ -62,8 +133,9 @@ pub fn block_icon(painter: &egui::Painter, rect: Rect) {
 }
 
 /// One square of the instance grid: icon on top, name centered below.
-pub fn tile(ui: &mut egui::Ui, p: &Palette, name: &str, selected: bool, running: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(TILE, Sense::click());
+pub fn tile(ui: &mut egui::Ui, p: &Palette, name: &str, face: &Face, side: f32, selected: bool, running: bool) -> Response {
+    let size = egui::vec2(side + 64.0, side + 60.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, name));
     if !ui.is_rect_visible(rect) {
         return response;
@@ -73,8 +145,8 @@ pub fn tile(ui: &mut egui::Ui, p: &Palette, name: &str, selected: bool, running:
         painter.rect_filled(rect, Rounding::same(8.0), p.hover);
     }
 
-    let icon = Rect::from_center_size(egui::pos2(rect.center().x, rect.min.y + 34.0), egui::vec2(48.0, 48.0));
-    block_icon(painter, icon);
+    let icon = Rect::from_center_size(egui::pos2(rect.center().x, rect.min.y + 10.0 + side / 2.0), egui::vec2(side, side));
+    face.paint(painter, icon);
     if selected {
         painter.rect_stroke(icon.expand(4.0), Rounding::same(8.0), Stroke::new(2.0_f32, p.accent));
     }
@@ -84,11 +156,11 @@ pub fn tile(ui: &mut egui::Ui, p: &Palette, name: &str, selected: bool, running:
     }
 
     let color = if selected { p.ink } else { p.text };
-    let mut job = LayoutJob::simple(name.to_owned(), FontId::proportional(12.5), color, TILE.x - 14.0);
+    let mut job = LayoutJob::simple(name.to_owned(), FontId::proportional(12.5), color, size.x - 14.0);
     job.wrap.max_rows = 2;
     job.halign = Align::Center;
     let galley = ui.fonts(|f| f.layout_job(job));
-    let pos = egui::pos2(rect.center().x, rect.min.y + 68.0);
+    let pos = egui::pos2(rect.center().x, rect.min.y + side + 20.0);
     if selected {
         let label = galley.rect.translate(pos.to_vec2()).expand2(egui::vec2(6.0, 2.0));
         painter.rect_filled(label, Rounding::same(4.0), p.accent);
@@ -153,10 +225,40 @@ pub fn nav_item(ui: &mut egui::Ui, p: &Palette, icon: Icon, label: &str, selecte
     }
     let icon_rect = Rect::from_center_size(egui::pos2(rect.min.x + 19.0, rect.center().y), egui::vec2(16.0, 16.0));
     let color = if selected { p.ink } else { p.accent };
-    draw_icon(painter, icon_rect, icon, color);
+    styled_icon(painter, icon_rect, icon, color, selected, p);
     let text = if selected { p.ink } else { p.text };
     painter.text(egui::pos2(rect.min.x + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, label, FontId::proportional(13.0), text);
     response
+}
+
+/// Draws an icon in the style chosen in Settings.
+fn styled_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32, selected: bool, p: &Palette) {
+    // These two are pictures already and look the same in every style.
+    let picture = matches!(icon, Icon::Head | Icon::Version);
+    match theme::icon_style() {
+        IconStyle::Outline => draw_icon(painter, rect, icon, color),
+        IconStyle::Mono => draw_icon(painter, rect, icon, if selected { p.ink } else { p.text }),
+        IconStyle::Tiles if picture => draw_icon(painter, rect, icon, color),
+        IconStyle::Tiles => {
+            let fill = rgb(match icon {
+                Icon::Add => 0x7fc242,
+                Icon::Folder => 0xf2b84b,
+                Icon::Settings => 0x9aa7b4,
+                Icon::Console | Icon::Logs => 0x6fd3c1,
+                Icon::Mods => 0xff7a6b,
+                Icon::Packs => 0xc79a6b,
+                Icon::Shaders => 0xb08cff,
+                Icon::Notes => 0xf2e27a,
+                Icon::Worlds => 0x5aa9ff,
+                Icon::Screenshots => 0xff8fc7,
+                Icon::Brush => 0xff9f43,
+                Icon::Java => 0xe8785a,
+                _ => 0x8bd46a,
+            });
+            painter.rect_filled(rect.expand(3.0), Rounding::same(5.0), fill);
+            draw_icon(painter, rect.shrink(1.0), icon, Color32::from_rgb(0x10, 0x12, 0x14));
+        }
+    }
 }
 
 fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -253,7 +355,7 @@ pub fn tool_button(ui: &mut egui::Ui, p: &Palette, icon: Icon, label: &str) -> R
         ui.painter().rect_filled(rect, Rounding::same(7.0), p.hover);
     }
     let icon_rect = Rect::from_center_size(egui::pos2(rect.min.x + 18.0, rect.center().y), egui::vec2(16.0, 16.0));
-    draw_icon(ui.painter(), icon_rect, icon, p.accent);
+    styled_icon(ui.painter(), icon_rect, icon, p.accent, false, p);
     let text_pos = egui::pos2(rect.min.x + 34.0, rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(text_pos, galley, p.text);
     response

@@ -4,6 +4,7 @@ use crate::data::{self, Account, Instance, Loader, Settings, SortBy};
 use crate::icons::Icons;
 mod browser;
 mod editor;
+mod looks;
 mod settings;
 mod updates;
 
@@ -88,6 +89,9 @@ pub struct App {
     settings_section: Section,
     updates: Updates,
     logo: egui::TextureHandle,
+    /// Instance whose icon is being chosen.
+    icon_picker: Option<String>,
+    rename_draft: Option<(String, String)>,
     new_account: String,
     settings_draft: Option<Settings>,
     group_draft: Option<(String, String)>,
@@ -123,7 +127,7 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, auto_launch: Option<String>) -> Self {
         let settings = data::load_settings();
         theme::load_fonts(&cc.egui_ctx);
-        theme::apply(&cc.egui_ctx, &settings.theme);
+        theme::apply(&cc.egui_ctx, &settings);
         cc.egui_ctx.set_zoom_factor(settings.zoom());
         let (events_tx, events) = channel();
         let (jobs_tx, jobs) = channel();
@@ -149,6 +153,8 @@ impl App {
             settings_section: Section::General,
             updates: Updates::default(),
             logo: load_logo(&cc.egui_ctx),
+            icon_picker: None,
+            rename_draft: None,
             new_account: String::new(),
             settings_draft: None,
             group_draft: None,
@@ -194,7 +200,7 @@ impl App {
         self.console.text.clear();
         net::configure(&self.settings.proxy);
         net::clear_cache();
-        theme::apply(ctx, &self.settings.theme);
+        theme::apply(ctx, &self.settings);
         ctx.set_zoom_factor(self.settings.zoom());
         if self.settings_draft.is_some() {
             self.settings_draft = Some(self.settings.clone());
@@ -246,7 +252,7 @@ impl App {
         let Some(error) = self.location_error.clone() else { return };
         let (mut retry, mut choose, mut use_default) = (false, false, false);
         modal("Data folder unavailable", [520.0, 240.0]).order(egui::Order::Foreground).show(ctx, |ui| {
-            ui.label(RichText::new(error).color(theme::palette(&self.settings.theme).danger));
+            ui.label(RichText::new(error).color(theme::palette().danger));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 retry = ui.button("Retry").clicked();
@@ -428,6 +434,14 @@ impl App {
             self.open_edit(inst.id.clone());
             ui.close_menu();
         }
+        if ui.button("Rename").clicked() {
+            self.rename_draft = Some((inst.id.clone(), inst.name.clone()));
+            ui.close_menu();
+        }
+        if ui.button("Change icon").clicked() {
+            self.icon_picker = Some(inst.id.clone());
+            ui.close_menu();
+        }
         if ui.button("Change group").clicked() {
             self.group_draft = Some((inst.id.clone(), inst.group.clone()));
             ui.close_menu();
@@ -452,7 +466,7 @@ impl App {
     }
 
     fn main_window(&mut self, ctx: &egui::Context) {
-        let p = theme::palette(&self.settings.theme);
+        let p = theme::palette();
         let bar = |x: f32, y: f32| egui::Frame::none().fill(p.background).inner_margin(egui::Margin::symmetric(x, y));
         egui::TopBottomPanel::top("toolbar").frame(bar(10.0, 7.0)).show(ctx, |ui| self.toolbar(ui, &p));
         egui::TopBottomPanel::bottom("status").frame(bar(12.0, 6.0)).show(ctx, |ui| self.status_bar(ui, &p));
@@ -552,9 +566,13 @@ impl App {
         let selected = self.selected_instance();
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.vertical_centered(|ui| {
-                let (icon, _) = ui.allocate_exact_size(egui::vec2(72.0, 72.0), Sense::hover());
-                if selected.is_some() {
-                    widgets::block_icon(ui.painter(), icon);
+                let (icon, response) = ui.allocate_exact_size(egui::vec2(72.0, 72.0), Sense::click());
+                if let Some(inst) = &selected {
+                    let face = self.face_of(ui.ctx(), inst);
+                    face.paint(ui.painter(), icon);
+                    if response.on_hover_text("Change icon").clicked() {
+                        self.icon_picker = Some(inst.id.clone());
+                    }
                 } else {
                     ui.painter().rect_stroke(icon, Rounding::same(6.0), Stroke::new(1.0_f32, p.border));
                 }
@@ -661,7 +679,9 @@ impl App {
         if self.settings.show_playtime {
             about += &format!("\nPlayed {}", widgets::short_time(inst.playtime_seconds));
         }
-        let response = widgets::tile(ui, p, &inst.name, selected, running).on_hover_text(about);
+        let face = self.face_of(ui.ctx(), inst);
+        let side = looks::icon_side(self.settings.tile_size);
+        let response = widgets::tile(ui, p, &inst.name, &face, side, selected, running).on_hover_text(about);
         if response.clicked() || response.secondary_clicked() {
             self.selected = Some(inst.id.clone());
         }
@@ -736,10 +756,10 @@ impl App {
                 }
             });
             if d.busy {
-                let p = theme::palette(&self.settings.theme);
+                let p = theme::palette();
                 ui.add(egui::ProgressBar::new(*d.progress.lock().unwrap()).show_percentage().fill(p.accent));
             }
-            let p = theme::palette(&self.settings.theme);
+            let p = theme::palette();
             ui.label(RichText::new(&d.status).color(p.muted).small());
         });
 
@@ -812,7 +832,7 @@ impl App {
         let conflicts = location::has_conflicts(&to);
         let (mut move_data, mut just_switch, mut cancel) = (false, false, false);
         modal("Change data folder", [480.0, 190.0]).order(egui::Order::Foreground).show(ctx, |ui| {
-            let p = theme::palette(&self.settings.theme);
+            let p = theme::palette();
             ui.label("New data folder:");
             ui.label(RichText::new(to.display().to_string()).monospace().small());
             ui.add_space(4.0);
@@ -900,7 +920,7 @@ impl App {
         if !self.console.open {
             return;
         }
-        let p = theme::palette(&self.settings.theme);
+        let p = theme::palette();
         let builder = egui::ViewportBuilder::default().with_icon(crate::app_icon()).with_title(self.console.title.clone()).with_inner_size([760.0, 520.0]);
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("console"), builder, |ctx, _| {
             egui::TopBottomPanel::top("console-bar").show(ctx, |ui| {
@@ -1017,7 +1037,7 @@ impl eframe::App for App {
         }
 
         // Enter launches and Delete removes, unless a text field or dialog has the focus.
-        let dialog = self.create.is_some() || self.edit.is_some() || self.settings_draft.is_some() || self.updates.prompt
+        let dialog = self.create.is_some() || self.edit.is_some() || self.settings_draft.is_some() || self.updates.prompt || self.icon_picker.is_some() || self.rename_draft.is_some()
             || self.group_draft.is_some() || self.confirm_delete.is_some() || self.location_confirm.is_some()
             || self.alert.is_some();
         if !dialog && !ctx.wants_keyboard_input() {
@@ -1036,6 +1056,7 @@ impl eframe::App for App {
         self.edit_dialog(ctx);
         self.settings_window(ctx);
         self.small_dialogs(ctx);
+        self.look_dialogs(ctx);
         // While the settings window is open these are drawn inside it.
         if self.settings_draft.is_none() {
             self.location_dialog(ctx);
