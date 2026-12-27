@@ -2,6 +2,7 @@
 
 mod data;
 mod game;
+mod icons;
 mod launch;
 mod location;
 mod modrinth;

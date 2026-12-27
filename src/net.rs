@@ -89,6 +89,23 @@ pub fn get_json(url: &str) -> Result<serde_json::Value> {
     serde_json::from_str(&get_string(url)?).map_err(|e| format!("Bad JSON from {url}: {e}"))
 }
 
+/// A small binary file such as an icon, refused if larger than `limit`.
+pub fn get_bytes(url: &str, limit: u64) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    get(url)?.into_reader().take(limit + 1).read_to_end(&mut out).map_err(|e| e.to_string())?;
+    if out.len() as u64 > limit {
+        return Err(format!("{url} is too large"));
+    }
+    Ok(out)
+}
+
+pub fn post_json(url: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
+    let agent = slot().read().unwrap().clone();
+    let response = agent.post(url).set("Content-Type", "application/json").send_string(&body.to_string()).map_err(|e| e.to_string())?;
+    let text = response.into_string().map_err(|e| e.to_string())?;
+    serde_json::from_str(&text).map_err(|e| format!("Bad JSON from {url}: {e}"))
+}
+
 pub fn post_form(url: &str, fields: &[(&str, &str)]) -> Result<String> {
     let agent = slot().read().unwrap().clone();
     agent.post(url).send_form(fields).map_err(|e| e.to_string())?.into_string().map_err(|e| e.to_string())

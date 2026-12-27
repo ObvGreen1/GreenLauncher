@@ -7,7 +7,6 @@ pub struct Palette {
     pub background: Color32,
     pub panel: Color32,
     pub field: Color32,
-    pub button: Color32,
     pub hover: Color32,
     pub text: Color32,
     pub muted: Color32,
@@ -27,7 +26,6 @@ pub fn palette(theme: &str) -> Palette {
             background: c(0xff, 0xff, 0xff),
             panel: c(0xf6, 0xf8, 0xf6),
             field: c(0xec, 0xef, 0xec),
-            button: c(0xe3, 0xe7, 0xe3),
             hover: c(0xd8, 0xde, 0xd8),
             text: c(0x1b, 0x21, 0x1d),
             muted: c(0x64, 0x70, 0x65),
@@ -41,7 +39,6 @@ pub fn palette(theme: &str) -> Palette {
             background: c(0x1e, 0x1f, 0x22),
             panel: c(0x16, 0x17, 0x19),
             field: c(0x2b, 0x2d, 0x31),
-            button: c(0x3f, 0x41, 0x47),
             hover: c(0x4d, 0x50, 0x58),
             text: c(0xe6, 0xe6, 0xe6),
             muted: c(0x94, 0x9b, 0xa4),
@@ -57,7 +54,6 @@ pub fn palette(theme: &str) -> Palette {
             background: c(0x00, 0x00, 0x00),
             panel: c(0x00, 0x00, 0x00),
             field: c(0x0b, 0x0c, 0x0d),
-            button: c(0x0b, 0x0c, 0x0d),
             hover: c(0x17, 0x1a, 0x18),
             text: c(0xf2, 0xf4, 0xf3),
             muted: c(0x8b, 0x94, 0x8c),
@@ -98,7 +94,8 @@ pub fn apply(ctx: &egui::Context, theme: &str) {
         w.rounding = Rounding::same(7.0);
         // Buttons are invisible at rest on an OLED panel and only light up on
         // hover. `bg_fill` must never be transparent; `weak_bg_fill` may be.
-        w.bg_fill = p.button;
+        // Only checkboxes, radios and sliders use this, so their boxes stay visible.
+        w.bg_fill = p.muted.gamma_multiply(0.35);
         w.weak_bg_fill = Color32::TRANSPARENT;
         w.bg_stroke = Stroke::NONE;
         w.fg_stroke = Stroke::new(1.0_f32, p.text);
@@ -110,7 +107,8 @@ pub fn apply(ctx: &egui::Context, theme: &str) {
     v.widgets.open.weak_bg_fill = p.hover;
 
     v.widgets.noninteractive.bg_fill = p.panel;
-    v.widgets.noninteractive.weak_bg_fill = Color32::TRANSPARENT;
+    // Disabled widgets fade towards this colour, so it must not be transparent.
+    v.widgets.noninteractive.weak_bg_fill = p.background;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.muted);
 

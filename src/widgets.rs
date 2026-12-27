@@ -128,10 +128,36 @@ pub enum Icon {
     Settings,
     Console,
     Head,
+    Version,
+    Mods,
+    Packs,
+    Shaders,
+    Notes,
+    Worlds,
+    Screenshots,
+    Logs,
 }
 
-fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, p: &Palette) {
-    let line = Stroke::new(1.6_f32, p.accent);
+/// Sidebar entry: icon and label, filled with the accent when selected.
+pub fn nav_item(ui: &mut egui::Ui, p: &Palette, icon: Icon, label: &str, selected: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label));
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, Rounding::same(7.0), p.accent);
+    } else if response.hovered() || response.has_focus() {
+        painter.rect_filled(rect, Rounding::same(7.0), p.hover);
+    }
+    let icon_rect = Rect::from_center_size(egui::pos2(rect.min.x + 19.0, rect.center().y), egui::vec2(16.0, 16.0));
+    let color = if selected { p.ink } else { p.accent };
+    draw_icon(painter, icon_rect, icon, color);
+    let text = if selected { p.ink } else { p.text };
+    painter.text(egui::pos2(rect.min.x + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, label, FontId::proportional(13.0), text);
+    response
+}
+
+fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
+    let line = Stroke::new(1.6_f32, color);
     let at = |x: f32, y: f32| rect.min + egui::vec2(x * rect.width(), y * rect.height());
     match icon {
         Icon::Add => {
@@ -146,7 +172,7 @@ fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, p: &Palette) {
         Icon::Settings => {
             for (y, knob) in [(0.2, 0.65), (0.5, 0.3), (0.8, 0.6)] {
                 painter.line_segment([at(0.05, y), at(0.95, y)], line);
-                painter.circle_filled(at(knob, y), 2.6, p.accent);
+                painter.circle_filled(at(knob, y), 2.6, color);
             }
         }
         Icon::Console => {
@@ -155,6 +181,45 @@ fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, p: &Palette) {
             painter.line_segment([at(0.52, 0.7), at(0.76, 0.7)], line);
         }
         Icon::Head => pixels(painter, rect, &HEAD, Color32::from_rgb(0x8a, 0x62, 0x48)),
+        Icon::Version => block_icon(painter, rect),
+        Icon::Mods => {
+            let points = (0..10)
+                .map(|i| {
+                    let a = std::f32::consts::PI * (i as f32 / 5.0 - 0.5);
+                    let r = if i % 2 == 0 { 0.52 } else { 0.22 } * rect.width();
+                    rect.center() + egui::vec2(a.cos(), a.sin()) * r
+                })
+                .collect();
+            painter.add(egui::Shape::closed_line(points, line));
+        }
+        Icon::Packs => {
+            painter.rect_stroke(Rect::from_min_max(at(0.08, 0.3), at(0.92, 0.9)), Rounding::same(2.0), line);
+            painter.add(egui::Shape::line(vec![at(0.34, 0.3), at(0.34, 0.1), at(0.66, 0.1), at(0.66, 0.3)], line));
+        }
+        Icon::Shaders => {
+            let hex = vec![at(0.5, 0.04), at(0.92, 0.27), at(0.92, 0.73), at(0.5, 0.96), at(0.08, 0.73), at(0.08, 0.27)];
+            painter.add(egui::Shape::closed_line(hex, line));
+            for end in [at(0.92, 0.27), at(0.08, 0.27), at(0.5, 0.96)] {
+                painter.line_segment([at(0.5, 0.5), end], line);
+            }
+        }
+        Icon::Notes | Icon::Logs => {
+            painter.rect_stroke(Rect::from_min_max(at(0.16, 0.05), at(0.84, 0.95)), Rounding::same(2.0), line);
+            let right = if matches!(icon, Icon::Notes) { 0.68 } else { 0.52 };
+            for y in [0.3, 0.5, 0.7] {
+                painter.line_segment([at(0.32, y), at(right, y)], line);
+            }
+        }
+        Icon::Worlds => {
+            painter.circle_stroke(rect.center(), rect.width() * 0.46, line);
+            painter.line_segment([at(0.04, 0.5), at(0.96, 0.5)], line);
+            painter.add(egui::Shape::ellipse_stroke(rect.center(), egui::vec2(rect.width() * 0.2, rect.height() * 0.46), line));
+        }
+        Icon::Screenshots => {
+            painter.rect_stroke(Rect::from_min_max(at(0.05, 0.12), at(0.95, 0.88)), Rounding::same(2.0), line);
+            painter.add(egui::Shape::line(vec![at(0.16, 0.74), at(0.42, 0.46), at(0.58, 0.64), at(0.68, 0.54), at(0.84, 0.74)], line));
+            painter.circle_filled(at(0.68, 0.32), 1.8, color);
+        }
     }
 }
 
@@ -168,13 +233,13 @@ pub fn tool_button(ui: &mut egui::Ui, p: &Palette, icon: Icon, label: &str) -> R
         ui.painter().rect_filled(rect, Rounding::same(7.0), p.hover);
     }
     let icon_rect = Rect::from_center_size(egui::pos2(rect.min.x + 18.0, rect.center().y), egui::vec2(16.0, 16.0));
-    draw_icon(ui.painter(), icon_rect, icon, p);
+    draw_icon(ui.painter(), icon_rect, icon, p.accent);
     let text_pos = egui::pos2(rect.min.x + 34.0, rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(text_pos, galley, p.text);
     response
 }
 
-/// "13h 13min", the way Prism writes playtime.
+/// "13h 13min"
 pub fn short_time(seconds: u64) -> String {
     match (seconds / 3600, seconds % 3600 / 60) {
         (0, 0) => format!("{seconds}s"),

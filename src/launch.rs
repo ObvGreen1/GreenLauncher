@@ -127,13 +127,84 @@ fn build_command(inst: &Instance, account: &Account, settings: &Settings, versio
         jvm.extend(["-Djava.library.path=${natives_directory}", "-cp", "${classpath}"].map(String::from));
     }
 
-    let mut args = vec![format!("-Xmx{}M", settings.memory_mb), format!("-Xms{}M", settings.memory_mb.min(512))];
+    let mut args = vec![format!("-Xmx{}M", settings.memory_mb), format!("-Xms{}M", settings.min_memory_mb.min(settings.memory_mb))];
     args.extend(split_args(&settings.custom_java_args));
     args.push("-Dorg.lwjgl.opengl.Display.allowSoftwareOpenGL=true".into());
     args.extend(substitute(&jvm, &vars));
     args.push(version["mainClass"].as_str().ok_or("Version has no mainClass")?.into());
     args.extend(substitute(&game_args, &vars));
+    let quick_play = chain.iter().any(|v| v["arguments"]["game"].to_string().contains("quickPlayMultiplayer"));
+    args.extend(extra_game_args(settings, &inst.overrides.join_server, quick_play));
     Ok((java, args))
+}
+
+/// Window size and auto-join arguments.
+fn extra_game_args(settings: &Settings, server: &str, quick_play: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    let window = settings.window;
+    if window.fullscreen {
+        args.push("--fullscreen".to_string());
+    } else if window.custom {
+        args.extend(["--width".into(), window.width.to_string(), "--height".into(), window.height.to_string()]);
+    }
+    let server = server.trim();
+    if !server.is_empty() {
+        if quick_play {
+            args.extend(["--quickPlayMultiplayer".into(), server.into()]);
+        } else {
+            let (host, port) = server.rsplit_once(':').unwrap_or((server, "25565"));
+            args.extend(["--server".into(), host.into(), "--port".into(), port.into()]);
+        }
+    }
+    args
+}
+
+/// NAME=value lines; blank lines, comments and lines without a name are skipped.
+fn parse_env(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .filter(|(k, _)| !k.is_empty())
+        .collect()
+}
+
+/// Runs a user's command through the shell and reports its output.
+fn run_hook(command: &str, inst: &Instance, env: &[(String, String)], sink: &dyn Fn(String)) -> Result<()> {
+    let command = command.trim();
+    if command.is_empty() {
+        return Ok(());
+    }
+    sink(format!("[GreenLauncher] Running: {command}"));
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("cmd");
+        // Passed through untouched so the user's own quoting is respected.
+        cmd.raw_arg("/C").raw_arg(command);
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", command]);
+        cmd
+    };
+    cmd.current_dir(inst.minecraft_dir())
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .env("INST_NAME", &inst.name)
+        .env("INST_DIR", inst.dir())
+        .env("INST_MC_DIR", inst.minecraft_dir())
+        .stdin(Stdio::null());
+    let out = game::hide_window(&mut cmd).output().map_err(|e| format!("Could not run command: {e}"))?;
+    for stream in [&out.stdout, &out.stderr] {
+        String::from_utf8_lossy(stream).lines().for_each(|l| sink(l.to_string()));
+    }
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("Command failed ({}): {command}", out.status))
+    }
 }
 
 fn forward(stream: impl Read + Send + 'static, send: impl Fn(String) + Send + 'static) -> std::thread::JoinHandle<()> {
@@ -187,8 +258,22 @@ pub fn run(mut inst: Instance, account: Account, settings: Settings, slot: Child
         let (java, args) = build_command(&inst, &account, &settings, &version, &step("Java"))?;
         sink(format!("{} {}", java.display(), args.join(" ")));
 
-        let mut cmd = Command::new(&java);
+        let env = parse_env(&settings.env_vars);
+        std::fs::create_dir_all(inst.minecraft_dir()).map_err(|e| e.to_string())?;
+        run_hook(&settings.commands.pre_launch, &inst, &env, &sink)?;
+
+        // A wrapper program receives the Java command as its arguments.
+        let mut wrapper = split_args(&settings.commands.wrapper).into_iter();
+        let mut cmd = match wrapper.next() {
+            Some(program) => {
+                let mut cmd = Command::new(program);
+                cmd.args(wrapper).arg(&java);
+                cmd
+            }
+            None => Command::new(&java),
+        };
         cmd.args(&args).current_dir(inst.minecraft_dir()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.envs(env.iter().map(|(k, v)| (k, v)));
         let mut child = game::hide_window(&mut cmd).spawn().map_err(|e| e.to_string())?;
         let readers = [
             forward(child.stdout.take().unwrap(), sink.clone()),
@@ -198,8 +283,9 @@ pub fn run(mut inst: Instance, account: Account, settings: Settings, slot: Child
         emit(Event::Started(inst.id.clone()));
 
         inst.last_played = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-        let _ = inst.save();
         let base = inst.playtime_seconds;
+        // Only the play fields are written, so settings changed meanwhile survive.
+        save_playtime(&mut inst, base);
         let started = Instant::now();
         let mut saved = Instant::now();
         let status = loop {
@@ -217,6 +303,9 @@ pub fn run(mut inst: Instance, account: Account, settings: Settings, slot: Child
             let _ = r.join();
         }
         save_playtime(&mut inst, base + started.elapsed().as_secs());
+        if let Err(e) = run_hook(&settings.commands.post_exit, &inst, &env, &sink) {
+            sink(format!("[GreenLauncher] {e}"));
+        }
         Ok(status.code().unwrap_or(-1))
     })();
 
@@ -296,6 +385,17 @@ mod tests {
         let vars = HashMap::from([("auth_player_name", "Steve".to_string())]);
         let args = ["--username", "${auth_player_name}", "--x", "${unknown}", "--keep"].map(String::from);
         assert_eq!(substitute(&args, &vars), ["--username", "Steve", "--keep"]);
+    }
+
+    #[test]
+    fn builds_window_server_and_env_options() {
+        let mut s = Settings::default();
+        assert!(extra_game_args(&s, " ", true).is_empty());
+        s.window.custom = true;
+        assert_eq!(extra_game_args(&s, "", true), ["--width", "854", "--height", "480"]);
+        s.window.fullscreen = true;
+        assert_eq!(extra_game_args(&s, "mc.example.net", false), ["--fullscreen", "--server", "mc.example.net", "--port", "25565"]);
+        assert_eq!(parse_env("A=1\n# B=2\n\n C = x=y \n=bad"), [("A".into(), "1".into()), ("C".into(), "x=y".into())]);
     }
 
     #[test]

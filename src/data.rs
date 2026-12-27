@@ -70,6 +70,65 @@ impl Default for ProxySettings {
     }
 }
 
+/// Size of the game window. Minecraft decides unless `custom` or `fullscreen` is set.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(default)]
+pub struct GameWindow {
+    pub custom: bool,
+    pub width: u32,
+    pub height: u32,
+    pub fullscreen: bool,
+}
+
+impl Default for GameWindow {
+    fn default() -> Self {
+        Self { custom: false, width: 854, height: 480, fullscreen: false }
+    }
+}
+
+/// Commands run around the game.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Commands {
+    pub pre_launch: String,
+    /// Program that starts Java, such as a performance overlay.
+    pub wrapper: String,
+    pub post_exit: String,
+}
+
+/// What the launcher does around a game session.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Behaviour {
+    pub minimize_on_launch: bool,
+    pub close_on_quit: bool,
+    pub show_console_on_launch: bool,
+    pub show_console_on_crash: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct Memory {
+    pub min: u32,
+    pub max: u32,
+}
+
+/// Per-instance replacements for global settings; `None` means use the global value.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Overrides {
+    pub memory: Option<Memory>,
+    pub java_args: Option<String>,
+    pub window: Option<GameWindow>,
+    pub behaviour: Option<Behaviour>,
+    pub commands: Option<Commands>,
+    pub env_vars: Option<String>,
+    /// Username to play with; empty uses the default account.
+    pub account: String,
+    /// Server to join as soon as the game starts.
+    pub join_server: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -83,6 +142,51 @@ pub struct Settings {
     pub memory_mb: u32,
     pub custom_java_args: String,
     pub default_java_path: String,
+    #[serde(rename = "minMemoryMB")]
+    pub min_memory_mb: u32,
+    pub minimize_on_launch: bool,
+    pub window: GameWindow,
+    pub commands: Commands,
+    /// One NAME=value pair per line.
+    pub env_vars: String,
+}
+
+impl Settings {
+    pub fn behaviour(&self) -> Behaviour {
+        Behaviour {
+            minimize_on_launch: self.minimize_on_launch,
+            close_on_quit: self.close_on_quit,
+            show_console_on_launch: self.show_console_on_launch,
+            show_console_on_crash: self.show_console_on_crash,
+        }
+    }
+
+    /// The settings an instance actually launches with.
+    pub fn for_instance(&self, o: &Overrides) -> Settings {
+        let mut s = self.clone();
+        if let Some(m) = o.memory {
+            (s.min_memory_mb, s.memory_mb) = (m.min, m.max);
+        }
+        if let Some(args) = &o.java_args {
+            s.custom_java_args = args.clone();
+        }
+        if let Some(window) = o.window {
+            s.window = window;
+        }
+        if let Some(b) = o.behaviour {
+            s.minimize_on_launch = b.minimize_on_launch;
+            s.close_on_quit = b.close_on_quit;
+            s.show_console_on_launch = b.show_console_on_launch;
+            s.show_console_on_crash = b.show_console_on_crash;
+        }
+        if let Some(commands) = &o.commands {
+            s.commands = commands.clone();
+        }
+        if let Some(env) = &o.env_vars {
+            s.env_vars = env.clone();
+        }
+        s
+    }
 }
 
 impl Default for Settings {
@@ -97,6 +201,11 @@ impl Default for Settings {
             memory_mb: 4096,
             custom_java_args: String::new(),
             default_java_path: String::new(),
+            min_memory_mb: 512,
+            minimize_on_launch: false,
+            window: GameWindow::default(),
+            commands: Commands::default(),
+            env_vars: String::new(),
         }
     }
 }
@@ -290,6 +399,8 @@ pub struct Instance {
     pub java_path_override: String,
     pub playtime_seconds: u64,
     pub last_played: u64,
+    pub overrides: Overrides,
+    pub notes: String,
     /// Where this instance was loaded from; not stored in instance.json.
     #[serde(skip)]
     pub path: PathBuf,
@@ -481,6 +592,21 @@ mod tests {
         assert_eq!((i.mc_version.as_str(), i.loader, i.playtime_seconds), ("1.20.1", Loader::Fabric, 5));
         let s: Settings = serde_json::from_str(r#"{"memoryMB":2048,"proxy":{"type":"SOCKS5","port":9}}"#).unwrap();
         assert_eq!((s.memory_mb, s.proxy.kind, s.proxy.port), (2048, ProxyType::Socks5, 9));
+    }
+
+    #[test]
+    fn instance_overrides_replace_only_what_they_set() {
+        let global = Settings { memory_mb: 4096, custom_java_args: "-Dglobal".into(), ..Default::default() };
+        let mut o = Overrides { memory: Some(Memory { min: 1024, max: 8192 }), ..Default::default() };
+        let s = global.for_instance(&o);
+        assert_eq!((s.min_memory_mb, s.memory_mb, s.custom_java_args.as_str()), (1024, 8192, "-Dglobal"));
+
+        o.behaviour = Some(Behaviour { close_on_quit: true, ..global.behaviour() });
+        let back: Overrides = serde_json::from_str(&serde_json::to_string(&o).unwrap()).unwrap();
+        assert_eq!(back, o);
+        // instance.json files written before overrides existed still load.
+        let old: Instance = serde_json::from_str(r#"{"id":"a","name":"b"}"#).unwrap();
+        assert_eq!(old.overrides, Overrides::default());
     }
 
     #[test]

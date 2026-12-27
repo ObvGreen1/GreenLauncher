@@ -1,14 +1,19 @@
 //! Main window, dialogs and console.
 
-use crate::data::{self, Account, Instance, Loader, ProxyType, Settings};
+use crate::data::{self, Account, Instance, Loader, Settings};
+use crate::icons::Icons;
+mod browser;
+mod editor;
+mod settings;
+
 use crate::game::{self, VersionEntry};
 use crate::launch::{self, ChildSlot, Event};
 use crate::location;
-use crate::modrinth::{self, Hit, Kind};
 use crate::theme::{self, Palette};
 use crate::net;
 use crate::widgets::{self, Icon};
 use eframe::egui::{self, RichText, Rounding, Sense, Stroke};
+use editor::Editor;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -39,28 +44,6 @@ struct CreateDialog {
     status: String,
     busy: bool,
     progress: Arc<Mutex<f32>>,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Tab {
-    Log,
-    Version,
-    Content(Kind),
-    Worlds,
-}
-
-struct EditDialog {
-    id: String,
-    tab: Tab,
-    fabric_version: String,
-    forge_version: String,
-    search: String,
-    results: Vec<Hit>,
-    results_kind: Kind,
-    result: Option<usize>,
-    file: Option<PathBuf>,
-    status: String,
-    busy: bool,
 }
 
 /// Confirmation shown before changing the data folder.
@@ -95,7 +78,10 @@ pub struct App {
     jobs: Receiver<Job>,
     console: Console,
     create: Option<CreateDialog>,
-    edit: Option<EditDialog>,
+    edit: Option<Editor>,
+    icons: Icons,
+    /// The settings each running instance was launched with.
+    sessions: HashMap<String, Settings>,
     accounts_open: bool,
     new_account: String,
     account_pick: Option<usize>,
@@ -153,6 +139,8 @@ impl App {
             console: Console { status: "Idle".into(), ..Default::default() },
             create: None,
             edit: None,
+            icons: Icons::new(),
+            sessions: HashMap::new(),
             accounts_open: false,
             new_account: String::new(),
             account_pick: None,
@@ -192,6 +180,7 @@ impl App {
         self.accounts = data::load_accounts();
         reload(&mut self.instances);
         self.selected = None;
+        self.edit = None;
         self.console.text.clear();
         net::configure(&self.settings.proxy);
         theme::apply(ctx, &self.settings.theme);
@@ -297,17 +286,20 @@ impl App {
             self.alert = Some("Instance is already running.".into());
             return;
         }
-        let Some(account) = self.accounts.first().cloned() else {
+        let wanted = self.accounts.iter().find(|a| a.username == inst.overrides.account);
+        let Some(account) = wanted.or_else(|| self.accounts.first()).cloned() else {
             self.alert = Some("No account configured. Add an account first.".into());
             self.accounts_open = true;
             return;
         };
         let slot: ChildSlot = Arc::default();
         self.running.insert(inst.id.clone(), slot.clone());
-        if self.settings.show_console_on_launch {
+        let settings = self.settings.for_instance(&inst.overrides);
+        if settings.show_console_on_launch {
             self.show_console(&inst.name);
         }
-        let (settings, tx, ctx) = (self.settings.clone(), self.events_tx.clone(), self.ctx.clone());
+        self.sessions.insert(inst.id.clone(), settings.clone());
+        let (tx, ctx) = (self.events_tx.clone(), self.ctx.clone());
         std::thread::spawn(move || launch::run(inst, account, settings, slot, tx, move || ctx.request_repaint()));
     }
 
@@ -340,6 +332,9 @@ impl App {
                 }
                 Event::Status(s) => self.console.status = s,
                 Event::Started(id) => {
+                    if self.sessions.get(&id).is_some_and(|s| s.minimize_on_launch) {
+                        self.ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(true));
+                    }
                     self.started.insert(id, true);
                     self.console.status = "Game running".into();
                 }
@@ -349,16 +344,21 @@ impl App {
                     reload(&mut self.instances);
                     self.console.status = if code == 0 { "Idle".into() } else { "Game crashed".into() };
                     let crashed = code != 0;
-                    if crashed && self.settings.show_console_on_crash {
+                    let session = self.sessions.remove(&id).unwrap_or_else(|| self.settings.clone());
+                    if session.minimize_on_launch && self.running.is_empty() {
+                        self.ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(false));
+                    }
+                    if crashed && session.show_console_on_crash {
                         self.show_console(&format!("{name} (crashed, exit code {code})"));
                     }
-                    if self.settings.close_on_quit && self.running.is_empty() {
+                    if session.close_on_quit && self.running.is_empty() {
                         self.ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
                     } else if crashed {
                         self.alert = Some(format!("Minecraft crashed (exit code {code}). Check the console window for details."));
                     }
                 }
                 Event::Failed { id, name, error } => {
+                    self.sessions.remove(&id);
                     self.running.remove(&id);
                     self.started.remove(&id);
                     self.console.status = "Launch failed".into();
@@ -399,21 +399,11 @@ impl App {
     }
 
     fn open_edit(&mut self, id: String) {
-        self.edit = Some(EditDialog {
-            id,
-            tab: Tab::Log,
-            fabric_version: String::new(),
-            forge_version: String::new(),
-            search: String::new(),
-            results: Vec::new(),
-            results_kind: Kind::Mod,
-            result: None,
-            file: None,
-            status: String::new(),
-            busy: false,
-        });
+        // Leave a window that is in the middle of a download alone.
+        if !self.edit.as_ref().is_some_and(|d| d.busy || d.id == id) {
+            self.edit = Some(Editor::new(id));
+        }
     }
-
     /// Actions shared by the sidebar and the context menu.
     fn instance_actions(&mut self, ui: &mut egui::Ui, inst: &Instance) {
         if ui.button("Edit").clicked() {
@@ -780,225 +770,6 @@ impl App {
         }
     }
 
-    /// Background work for the edit dialog; the returned string becomes its status.
-    fn edit_task(&mut self, d: &mut EditDialog, message: String, work: impl FnOnce() -> Result<String, String> + Send + 'static) {
-        d.busy = true;
-        d.status = message;
-        self.spawn(move || {
-            let result = work();
-            Box::new(move |app: &mut App| {
-                reload(&mut app.instances);
-                if let Some(d) = app.edit.as_mut() {
-                    d.busy = false;
-                    d.file = None;
-                    d.status = result.unwrap_or_else(|e| format!("Failed: {e}"));
-                }
-            })
-        });
-    }
-
-    fn edit_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut d) = self.edit.take() else { return };
-        let Some(inst) = self.instance(&d.id).cloned() else { return };
-        let p = theme::palette(&self.settings.theme);
-        let mut open = true;
-        modal("Edit Instance", [720.0, 520.0]).open(&mut open).show(ctx, |ui| {
-            ui.label(RichText::new(&inst.name).strong());
-            ui.horizontal(|ui| {
-                let previous = d.tab;
-                for (tab, label) in [
-                    (Tab::Log, "Minecraft Log"),
-                    (Tab::Version, "Version"),
-                    (Tab::Content(Kind::Mod), "Mods"),
-                    (Tab::Content(Kind::ResourcePack), "Resource Packs"),
-                    (Tab::Content(Kind::Shader), "Shader Packs"),
-                    (Tab::Worlds, "Worlds"),
-                ] {
-                    ui.selectable_value(&mut d.tab, tab, label);
-                }
-                if previous != d.tab {
-                    d.file = None;
-                    d.result = None;
-                }
-            });
-            ui.separator();
-            match d.tab {
-                Tab::Log => {
-                    ui.horizontal(|ui| {
-                        if ui.button("Open live console").clicked() {
-                            self.show_console(&inst.name);
-                        }
-                        if ui.button("Copy").clicked() {
-                            ui.ctx().copy_text(self.console.text.clone());
-                        }
-                    });
-                    log_view(ui, &self.console.text, 360.0, &p);
-                }
-                Tab::Version => self.version_tab(ui, &mut d, &inst),
-                Tab::Content(kind) => self.content_tab(ui, &mut d, &inst, kind),
-                Tab::Worlds => {
-                    ui.label("Worlds in this instance:");
-                    let mut worlds: Vec<String> = std::fs::read_dir(inst.saves_dir())
-                        .into_iter()
-                        .flatten()
-                        .flatten()
-                        .filter(|e| e.path().is_dir())
-                        .map(|e| e.file_name().to_string_lossy().into_owned())
-                        .collect();
-                    worlds.sort();
-                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                        for w in worlds {
-                            ui.label(w);
-                        }
-                    });
-                    if ui.button("Open folder").clicked() {
-                        if let Err(e) = open_folder(inst.saves_dir()) {
-                            self.alert = Some(format!("Failed: {e}"));
-                        }
-                    }
-                }
-            }
-            ui.horizontal(|ui| {
-                if d.busy {
-                    ui.spinner();
-                }
-                ui.label(&d.status);
-            });
-        });
-        if open || d.busy {
-            self.edit = Some(d);
-        }
-    }
-
-    fn version_tab(&mut self, ui: &mut egui::Ui, d: &mut EditDialog, inst: &Instance) {
-        ui.label(format!(
-            "Version: {} | Loader: {} | Launched version id: {}",
-            inst.mc_version,
-            inst.loader.label(),
-            inst.version_id
-        ));
-        let idle = !d.busy && !self.running.contains_key(&inst.id);
-        let mut install: Option<(Loader, String)> = None;
-        ui.add_enabled_ui(idle, |ui| {
-            ui.label("Install/switch loader:");
-            ui.horizontal(|ui| {
-                if ui.button("Install/switch Fabric").clicked() {
-                    install = Some((Loader::Fabric, d.fabric_version.clone()));
-                }
-                ui.add(egui::TextEdit::singleline(&mut d.fabric_version).hint_text("Loader version (empty = latest)"));
-            });
-            ui.horizontal(|ui| {
-                if ui.button("Install/switch Forge").clicked() {
-                    install = Some((Loader::Forge, d.forge_version.clone()));
-                }
-                ui.add(egui::TextEdit::singleline(&mut d.forge_version).hint_text("Forge version (empty = latest)"));
-            });
-            if ui.add_enabled(inst.loader != Loader::None, egui::Button::new("Update loader to latest")).clicked() {
-                install = Some((inst.loader, String::new()));
-            }
-            if ui.button("Remove loader (revert to vanilla)").clicked() {
-                let mut updated = inst.clone();
-                updated.loader = Loader::None;
-                updated.version_id = updated.mc_version.clone();
-                updated.loader_version.clear();
-                self.save_instance(&updated);
-                d.status = "Loader removed.".into();
-            }
-        });
-        if let Some((loader, wanted)) = install {
-            let (mut inst, settings) = (inst.clone(), self.settings.clone());
-            self.edit_task(d, format!("Installing {} (this can take a while)...", loader.label()), move || {
-                // The loader is only recorded once the install succeeds.
-                inst.version_id = if loader == Loader::Forge {
-                    game::install_forge(&inst, &settings, &wanted, &|_| {})?
-                } else {
-                    game::install_fabric(&inst, &wanted, &|_| {})?
-                };
-                inst.loader = loader;
-                inst.loader_version.clear();
-                inst.save().map_err(|e| e.to_string())?;
-                Ok(format!("Done. Now: {}", inst.version_id))
-            });
-        }
-    }
-
-    fn content_tab(&mut self, ui: &mut egui::Ui, d: &mut EditDialog, inst: &Instance, kind: Kind) {
-        ui.label(format!("Installed ({}):", kind.dir_name()));
-        egui::ScrollArea::vertical().id_salt("installed").max_height(120.0).auto_shrink([false, true]).show(ui, |ui| {
-            for path in modrinth::installed(inst, kind) {
-                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                if ui.selectable_label(d.file.as_ref() == Some(&path), name).clicked() {
-                    d.file = Some(path);
-                }
-            }
-        });
-        let ready = !d.busy && d.file.is_some();
-        ui.horizontal(|ui| {
-            if ui.add_enabled(ready, egui::Button::new("Remove selected")).clicked() {
-                if let Some(file) = d.file.take() {
-                    d.status = match std::fs::remove_file(file) {
-                        Ok(()) => "Removed.".into(),
-                        Err(e) => format!("Remove failed: {e}"),
-                    };
-                }
-            }
-            if ui.add_enabled(ready, egui::Button::new("Update selected")).clicked() {
-                if let Some(file) = d.file.clone() {
-                    let inst = inst.clone();
-                    self.edit_task(d, "Checking for update...".into(), move || modrinth::update(&inst, kind, &file));
-                }
-            }
-        });
-        ui.separator();
-        let mut search = false;
-        ui.horizontal(|ui| {
-            let hint = format!("Search {}s on Modrinth...", kind.project_type());
-            let field = ui.add(egui::TextEdit::singleline(&mut d.search).hint_text(hint).desired_width(360.0));
-            search = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            search |= ui.button("Search").clicked();
-        });
-        if search && !d.busy {
-            d.busy = true;
-            d.status = "Searching...".into();
-            let (inst, query) = (inst.clone(), d.search.clone());
-            self.spawn(move || {
-                let result = modrinth::search(&inst, kind, &query);
-                Box::new(move |app: &mut App| {
-                    let Some(d) = app.edit.as_mut() else { return };
-                    d.busy = false;
-                    match result {
-                        Ok(hits) => {
-                            d.status = format!("Found {} results", hits.len());
-                            d.results = hits;
-                            d.results_kind = kind;
-                            d.result = None;
-                        }
-                        Err(e) => d.status = format!("Search failed: {e}"),
-                    }
-                })
-            });
-        }
-        egui::ScrollArea::vertical().id_salt("results").max_height(170.0).auto_shrink([false, false]).show(ui, |ui| {
-            if d.results_kind != kind {
-                return;
-            }
-            for (i, hit) in d.results.iter().enumerate() {
-                let text = format!("{} by {} ({} downloads)\n{}", hit.title, hit.author, hit.downloads, hit.description);
-                if ui.selectable_label(d.result == Some(i), text).clicked() {
-                    d.result = Some(i);
-                }
-            }
-        });
-        let picked = d.result.filter(|_| d.results_kind == kind).and_then(|i| d.results.get(i));
-        let picked = picked.map(|h| (h.project_id.clone(), h.title.clone()));
-        if ui.add_enabled(!d.busy && picked.is_some(), egui::Button::new("Add selected")).clicked() {
-            if let Some((project, title)) = picked {
-                let inst = inst.clone();
-                self.edit_task(d, format!("Downloading {title}..."), move || modrinth::install(&inst, kind, &project));
-            }
-        }
-    }
-
     fn accounts_dialog(&mut self, ctx: &egui::Context) {
         if !self.accounts_open {
             return;
@@ -1031,117 +802,6 @@ impl App {
             ui.label("Note: offline mode only works on servers with online-mode=false.");
         });
         self.accounts_open = open;
-    }
-
-    fn settings_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut s) = self.settings_draft.take() else { return };
-        let mut open = true;
-        let (mut save, mut cancel) = (false, false);
-        modal("Settings", [560.0, 500.0]).open(&mut open).show(ctx, |ui| {
-            let p = theme::palette(&s.theme);
-            ui.heading("Data folder");
-            ui.label(RichText::new(data::launcher_dir().display().to_string()).monospace().small());
-            let env = location::env_override();
-            let custom = location::is_custom();
-            let can_change = !env && !self.is_busy();
-            ui.horizontal(|ui| {
-                if ui.add_enabled(can_change, egui::Button::new("Change...")).clicked() {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        if let Err(e) = location::validate_target(&data::launcher_dir(), &dir, false, self.is_busy()) {
-                            self.alert = Some(e);
-                        } else {
-                            self.location_confirm = Some(LocationConfirm { target: Some(dir) });
-                        }
-                    }
-                }
-                if ui.add_enabled(can_change && custom, egui::Button::new("Reset to default")).clicked() {
-                    if let Err(e) = location::validate_target(&data::launcher_dir(), &location::default_dir(), false, self.is_busy()) {
-                        self.alert = Some(e);
-                    } else {
-                        self.location_confirm = Some(LocationConfirm { target: None });
-                    }
-                }
-                if ui.button("Open").clicked() {
-                    if let Err(e) = open_folder(data::launcher_dir()) {
-                        self.alert = Some(format!("Could not open folder: {e}"));
-                    }
-                }
-            });
-            if env {
-                ui.label(RichText::new("Overridden by GREENLAUNCHER_DIR; unset it to change folders.").color(p.muted).small());
-            } else {
-                ui.label(RichText::new("Remembered in location.json in the default folder.").color(p.muted).small());
-            }
-            if self.location_busy {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Moving data...");
-                });
-            }
-            ui.separator();
-            ui.heading("General");
-            ui.horizontal(|ui| {
-                ui.label("Appearance:");
-                ui.radio_value(&mut s.theme, "dark".to_string(), "OLED");
-                ui.radio_value(&mut s.theme, "graphite".to_string(), "Graphite");
-                ui.radio_value(&mut s.theme, "light".to_string(), "Light");
-            });
-            ui.label(RichText::new("OLED uses a true-black canvas. Graphite is the dim gray theme.").color(p.muted).small());
-            ui.heading("Game launch behavior");
-            ui.checkbox(&mut s.start_minimized, "Start the launcher minimized");
-            ui.checkbox(&mut s.close_on_quit, "When the game quits, close the launcher");
-            ui.checkbox(&mut s.show_console_on_launch, "Show console window when the game is launched");
-            ui.checkbox(&mut s.show_console_on_crash, "Show console window when the game crashes");
-            ui.heading("Proxy");
-            ui.horizontal(|ui| {
-                for (kind, label) in [(ProxyType::System, "System default"), (ProxyType::None, "None"), (ProxyType::Socks5, "SOCKS5"), (ProxyType::Http, "HTTP")] {
-                    ui.radio_value(&mut s.proxy.kind, kind, label);
-                }
-            });
-            egui::Grid::new("proxy").num_columns(2).show(ui, |ui| {
-                ui.label("Address:");
-                ui.text_edit_singleline(&mut s.proxy.address);
-                ui.end_row();
-                ui.label("Port:");
-                ui.add(egui::DragValue::new(&mut s.proxy.port).range(1..=65535));
-                ui.end_row();
-                ui.label("Username:");
-                ui.text_edit_singleline(&mut s.proxy.username);
-                ui.end_row();
-                ui.label("Password:");
-                ui.add(egui::TextEdit::singleline(&mut s.proxy.password).password(true));
-                ui.end_row();
-            });
-            ui.heading("Memory & Java");
-            egui::Grid::new("java").num_columns(2).show(ui, |ui| {
-                ui.label("Memory (MB):");
-                ui.add(egui::DragValue::new(&mut s.memory_mb).range(512..=65536).speed(64));
-                ui.end_row();
-                ui.label("Custom Java arguments:");
-                ui.text_edit_singleline(&mut s.custom_java_args);
-                ui.end_row();
-                ui.label("Default Java path override:");
-                ui.text_edit_singleline(&mut s.default_java_path);
-                ui.end_row();
-            });
-            ui.horizontal(|ui| {
-                save = ui.button("Save").clicked();
-                cancel = ui.button("Cancel").clicked();
-            });
-        });
-        if save {
-            s.proxy.address = s.proxy.address.trim().into();
-            match data::save_settings(&s) {
-                Ok(()) => {
-                    net::configure(&s.proxy);
-                    theme::apply(ctx, &s.theme);
-                    self.settings = s;
-                }
-                Err(e) => self.alert = Some(format!("Failed saving settings: {e}")),
-            }
-        } else if open && !cancel {
-            self.settings_draft = Some(s);
-        }
     }
 
     fn location_dialog(&mut self, ctx: &egui::Context) {

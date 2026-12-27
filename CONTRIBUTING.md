@@ -39,6 +39,8 @@ The launcher is written in Rust with [egui](https://github.com/emilk/egui).
 | --- | --- |
 | `src/main.rs` | Entry point and window setup |
 | `src/ui.rs` | Main window, dialogs and console |
+| `src/ui/` | Instance window, download screen and settings |
+| `src/icons.rs` | Background image loading |
 | `src/widgets.rs` | Instance tiles, icons and toolbar buttons |
 | `src/theme.rs` | OLED, Graphite and Light palettes |
 | `src/data.rs` | Settings, accounts and instances on disk |

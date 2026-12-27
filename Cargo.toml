@@ -18,6 +18,8 @@ md-5 = "0.10"
 sha1 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+flate2 = "1"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"

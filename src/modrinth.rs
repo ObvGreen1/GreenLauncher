@@ -1,14 +1,20 @@
-//! Modrinth v2 search, install, update and remove.
+//! Modrinth v2 browsing and installing, plus the list of files already in an instance.
 
 use crate::data::Instance;
 use crate::net::{self, Result};
 use serde_json::Value;
 use sha1::{Digest, Sha1};
+use std::collections::HashMap;
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 const API: &str = "https://api.modrinth.com/v2";
+pub const PAGE_SIZE: usize = 25;
+const DISABLED: &str = ".disabled";
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
     Mod,
     ResourcePack,
@@ -30,20 +36,74 @@ impl Kind {
             Kind::Shader => "shaderpacks",
         }
     }
+    pub fn title(self) -> &'static str {
+        match self {
+            Kind::Mod => "Mods",
+            Kind::ResourcePack => "Resource packs",
+            Kind::Shader => "Shader packs",
+        }
+    }
     pub fn dir(self, inst: &Instance) -> PathBuf {
         inst.minecraft_dir().join(self.dir_name())
     }
-    fn loader(self, inst: &Instance) -> Option<&'static str> {
-        inst.loader.modrinth().filter(|_| self == Kind::Mod)
+}
+
+/// What a project must be compatible with.
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub mc_version: String,
+    /// Only set for mods; packs do not depend on the mod loader.
+    pub loader: Option<&'static str>,
+}
+
+impl Target {
+    pub fn new(inst: &Instance, kind: Kind) -> Self {
+        Self {
+            mc_version: inst.mc_version.clone(),
+            loader: inst.loader.modrinth().filter(|_| kind == Kind::Mod),
+        }
     }
 }
 
+pub const SORTS: [(&str, &str); 5] = [
+    ("Relevance", "relevance"),
+    ("Downloads", "downloads"),
+    ("Followers", "follows"),
+    ("Newest", "newest"),
+    ("Recently updated", "updated"),
+];
+
+#[derive(Clone, Debug, Default)]
 pub struct Hit {
     pub project_id: String,
     pub title: String,
     pub description: String,
     pub author: String,
     pub downloads: u64,
+    pub icon_url: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Version {
+    pub id: String,
+    pub project_id: String,
+    pub number: String,
+    pub channel: String,
+    pub date: String,
+    pub file_name: String,
+    pub url: String,
+    pub sha1: String,
+    /// Project ids this version cannot run without.
+    pub requires: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Project {
+    pub id: String,
+    pub slug: String,
+    pub title: String,
+    pub icon_url: String,
+    pub body: String,
 }
 
 fn encode(s: &str) -> String {
@@ -52,15 +112,23 @@ fn encode(s: &str) -> String {
         .collect()
 }
 
-pub fn search(inst: &Instance, kind: Kind, query: &str) -> Result<Vec<Hit>> {
-    let mut facets = vec![vec![format!("project_type:{}", kind.project_type())], vec![format!("versions:{}", inst.mc_version)]];
-    if let Some(loader) = kind.loader(inst) {
+fn text(v: &Value, key: &str) -> String {
+    v[key].as_str().unwrap_or_default().to_string()
+}
+
+/// An empty query lists everything compatible, so there is always something to browse.
+pub fn search(target: &Target, kind: Kind, query: &str, sort: &str, offset: usize) -> Result<(Vec<Hit>, usize)> {
+    let mut facets = vec![vec![format!("project_type:{}", kind.project_type())], vec![format!("versions:{}", target.mc_version)]];
+    if let Some(loader) = target.loader {
         facets.push(vec![format!("categories:{loader}")]);
     }
     let facets = serde_json::to_string(&facets).map_err(|e| e.to_string())?;
-    let root = net::get_json(&format!("{API}/search?limit=30&index=relevance&query={}&facets={}", encode(query), encode(&facets)))?;
-    let text = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
-    Ok(root["hits"]
+    let root = net::get_json(&format!(
+        "{API}/search?limit={PAGE_SIZE}&offset={offset}&index={sort}&query={}&facets={}",
+        encode(query),
+        encode(&facets)
+    ))?;
+    let hits = root["hits"]
         .as_array()
         .ok_or("Unexpected search response")?
         .iter()
@@ -70,55 +138,362 @@ pub fn search(inst: &Instance, kind: Kind, query: &str) -> Result<Vec<Hit>> {
             description: text(h, "description"),
             author: text(h, "author"),
             downloads: h["downloads"].as_u64().unwrap_or(0),
+            icon_url: text(h, "icon_url"),
         })
-        .collect())
+        .collect();
+    Ok((hits, root["total_hits"].as_u64().unwrap_or(0) as usize))
 }
 
-/// (file name, url) of the newest version compatible with the instance.
-fn latest(inst: &Instance, kind: Kind, project: &str) -> Result<Option<(String, String)>> {
-    let mut url = format!("{API}/project/{}/version?game_versions={}", encode(project), encode(&format!("[\"{}\"]", inst.mc_version)));
-    if let Some(loader) = kind.loader(inst) {
+fn parse_project(v: &Value) -> Project {
+    Project { id: text(v, "id"), slug: text(v, "slug"), title: text(v, "title"), icon_url: text(v, "icon_url"), body: text(v, "body") }
+}
+
+pub fn project(id: &str) -> Result<Project> {
+    Ok(parse_project(&net::get_json(&format!("{API}/project/{}", encode(id)))?))
+}
+
+fn parse_version(v: &Value) -> Option<Version> {
+    let files = v["files"].as_array()?;
+    let file = files.iter().find(|f| f["primary"] == true).or_else(|| files.first())?;
+    // Keep only the file name so a response can never write outside the folder.
+    let file_name = Path::new(file["filename"].as_str()?).file_name()?.to_string_lossy().into_owned();
+    Some(Version {
+        id: text(v, "id"),
+        project_id: text(v, "project_id"),
+        number: text(v, "version_number"),
+        channel: text(v, "version_type"),
+        date: text(v, "date_published").chars().take(10).collect(),
+        file_name,
+        url: file["url"].as_str()?.to_string(),
+        sha1: text(&file["hashes"], "sha1"),
+        requires: v["dependencies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|d| d["dependency_type"] == "required")
+            .filter_map(|d| d["project_id"].as_str().map(str::to_string))
+            .collect(),
+    })
+}
+
+/// Versions of a project that fit the instance, newest first.
+pub fn versions(target: &Target, project: &str) -> Result<Vec<Version>> {
+    let mut url = format!(
+        "{API}/project/{}/version?game_versions={}",
+        encode(project),
+        encode(&format!("[\"{}\"]", target.mc_version))
+    );
+    if let Some(loader) = target.loader {
         url += &format!("&loaders={}", encode(&format!("[\"{loader}\"]")));
     }
-    let versions = net::get_json(&url)?;
-    let Some(files) = versions[0]["files"].as_array() else { return Ok(None) };
-    let file = files.iter().find(|f| f["primary"] == true).or_else(|| files.first());
-    Ok(file.and_then(|f| {
-        // Keep only the file name so a response can never write outside the folder.
-        let name = Path::new(f["filename"].as_str()?).file_name()?.to_string_lossy().into_owned();
-        Some((name, f["url"].as_str()?.to_string()))
-    }))
+    let root = net::get_json(&url)?;
+    Ok(root.as_array().ok_or("Unexpected version response")?.iter().filter_map(parse_version).collect())
 }
 
-pub fn install(inst: &Instance, kind: Kind, project: &str) -> Result<String> {
-    let (name, url) = latest(inst, kind, project)?.ok_or(format!("No version compatible with {}", inst.mc_version))?;
-    net::download(&url, &kind.dir(inst).join(&name), &|_| {})?;
-    Ok(format!("Installed: {name}"))
+/// Newest release if there is one, otherwise the newest of anything.
+pub fn preferred(list: &[Version]) -> Option<&Version> {
+    list.iter().find(|v| v.channel == "release").or_else(|| list.first())
 }
 
-pub fn update(inst: &Instance, kind: Kind, file: &Path) -> Result<String> {
-    let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
-    let hash: String = Sha1::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-    let current = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let version = net::get_json(&format!("{API}/version_file/{hash}?algorithm=sha1"))?;
-    let project = version["project_id"].as_str().ok_or("This file is not on Modrinth")?;
-    let Some((name, url)) = latest(inst, kind, project)? else { return Ok(format!("No compatible update: {current}")) };
-    if name == current {
-        return Ok(format!("Already latest: {current}"));
+fn sha1_of(path: &Path) -> std::io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let (mut hash, mut buf) = (Sha1::new(), vec![0u8; 64 * 1024]);
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect());
+        }
+        hash.update(&buf[..n]);
     }
-    // Download first, so a failed update keeps the old file.
-    net::download(&url, &kind.dir(inst).join(&name), &|_| {})?;
-    std::fs::remove_file(file).map_err(|e| e.to_string())?;
-    Ok(format!("Updated from {current}"))
 }
 
-pub fn installed(inst: &Instance, kind: Kind) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(kind.dir(inst)) else { return Vec::new() };
-    let mut out: Vec<PathBuf> = entries
+/// Downloads `version` into `dir`. `replaces` is removed only after the new file has arrived.
+pub fn install(dir: &Path, version: &Version, replaces: Option<&Path>) -> Result<PathBuf> {
+    if !version.url.starts_with("https://") {
+        return Err("Refusing a download that is not HTTPS".into());
+    }
+    let disabled = replaces.is_some_and(|p| !is_enabled(p));
+    let name = if disabled { format!("{}{DISABLED}", version.file_name) } else { version.file_name.clone() };
+    let target = dir.join(name);
+    let staging = dir.join(format!("{}.download", version.file_name));
+    net::download(&version.url, &staging, &|_| {})?;
+    let ok = version.sha1.is_empty() || sha1_of(&staging).is_ok_and(|h| h.eq_ignore_ascii_case(&version.sha1));
+    if !ok {
+        let _ = fs::remove_file(&staging);
+        return Err(format!("{} arrived damaged; nothing was changed", version.file_name));
+    }
+    fs::rename(&staging, &target).map_err(|e| e.to_string())?;
+    if let Some(old) = replaces.filter(|old| *old != target && old.exists()) {
+        fs::remove_file(old).map_err(|e| format!("Could not remove {}: {e}", old.display()))?;
+    }
+    Ok(target)
+}
+
+/// A file in an instance's mods, resource pack or shader folder.
+#[derive(Clone, Debug, Default)]
+pub struct Local {
+    pub path: PathBuf,
+    pub enabled: bool,
+    pub modified_ms: u64,
+    pub title: String,
+    pub version: String,
+    /// Empty when Modrinth does not know the file.
+    pub project_id: String,
+    pub slug: String,
+    pub icon_url: String,
+    /// Icon packed inside the file, used when there is no online one.
+    pub inner_icon: String,
+}
+
+impl Local {
+    pub fn provider(&self) -> &'static str {
+        if self.project_id.is_empty() { "Unknown" } else { "Modrinth" }
+    }
+    pub fn file_name(&self) -> String {
+        self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+    }
+}
+
+pub fn is_enabled(path: &Path) -> bool {
+    !path.to_string_lossy().to_lowercase().ends_with(DISABLED)
+}
+
+fn is_content(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    let name = name.strip_suffix(DISABLED).unwrap_or(&name);
+    name.ends_with(".jar") || name.ends_with(".zip")
+}
+
+/// Switches a file on or off by adding or removing the `.disabled` suffix.
+pub fn set_enabled(path: &Path, enabled: bool) -> Result<PathBuf> {
+    if is_enabled(path) == enabled {
+        return Ok(path.to_path_buf());
+    }
+    let name = path.file_name().ok_or("Not a file")?.to_string_lossy().into_owned();
+    let new_name = if enabled { name[..name.len() - DISABLED.len()].to_string() } else { format!("{name}{DISABLED}") };
+    let target = path.with_file_name(new_name);
+    if target.exists() {
+        return Err(format!("{} already exists", target.display()));
+    }
+    fs::rename(path, &target).map_err(|e| e.to_string())?;
+    Ok(target)
+}
+
+/// Name, version and icon a Fabric mod declares about itself.
+fn read_fabric_info(path: &Path, item: &mut Local) {
+    let Ok(file) = fs::File::open(path) else { return };
+    let Ok(mut zip) = zip::ZipArchive::new(file) else { return };
+    let Ok(entry) = zip.by_name("fabric.mod.json") else { return };
+    let mut raw = String::new();
+    if entry.take(1 << 20).read_to_string(&mut raw).is_err() {
+        return;
+    }
+    let Ok(json) = serde_json::from_str::<Value>(&raw) else { return };
+    if let Some(name) = json["name"].as_str() {
+        item.title = name.into();
+    }
+    item.version = text(&json, "version");
+    item.inner_icon = text(&json, "icon");
+}
+
+/// Reads the folder without touching the network.
+pub fn scan(dir: &Path) -> Vec<Local> {
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    let mut out: Vec<Local> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("jar") || x.eq_ignore_ascii_case("zip")))
+        .filter(|p| p.is_file() && is_content(p))
+        .map(|path| {
+            let modified_ms = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis() as u64);
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let name = name.strip_suffix(DISABLED).unwrap_or(&name);
+            let title = name.rsplit_once('.').map_or(name, |(stem, _)| stem).to_string();
+            let mut item = Local { enabled: is_enabled(&path), modified_ms, title, path: path.clone(), ..Default::default() };
+            read_fabric_info(&path, &mut item);
+            item
+        })
         .collect();
-    out.sort_by_key(|p| p.to_string_lossy().to_lowercase());
+    out.sort_by_key(|l| l.title.to_lowercase());
     out
+}
+
+/// Fills in titles, icons and versions for the files Modrinth recognises.
+pub fn identify(items: &mut [Local]) -> Result<()> {
+    let hashes: Vec<Option<String>> = items.iter().map(|i| sha1_of(&i.path).ok()).collect();
+    let known: Vec<&String> = hashes.iter().flatten().collect();
+    if known.is_empty() {
+        return Ok(());
+    }
+    let by_hash = net::post_json(&format!("{API}/version_files"), &serde_json::json!({ "hashes": known, "algorithm": "sha1" }))?;
+    let mut ids: Vec<&str> = by_hash.as_object().into_iter().flatten().filter_map(|(_, v)| v["project_id"].as_str()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let ids = serde_json::to_string(&ids).map_err(|e| e.to_string())?;
+    let projects: HashMap<String, Project> = net::get_json(&format!("{API}/projects?ids={}", encode(&ids)))?
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(parse_project)
+        .map(|p| (p.id.clone(), p))
+        .collect();
+    for (item, hash) in items.iter_mut().zip(hashes) {
+        let Some(found) = hash.and_then(|h| by_hash.get(&h)) else { continue };
+        item.project_id = text(found, "project_id");
+        item.version = text(found, "version_number");
+        if let Some(p) = projects.get(&item.project_id) {
+            item.title = p.title.clone();
+            item.slug = p.slug.clone();
+            item.icon_url = p.icon_url.clone();
+        }
+    }
+    items.sort_by_key(|l| l.title.to_lowercase());
+    Ok(())
+}
+
+/// Replaces a file with the newest compatible version. Returns false if it was already current.
+pub fn update(target: &Target, item: &Local) -> Result<bool> {
+    if item.project_id.is_empty() {
+        return Ok(false);
+    }
+    let list = versions(target, &item.project_id)?;
+    let Some(latest) = preferred(&list) else { return Ok(false) };
+    let current = item.file_name();
+    if current.strip_suffix(DISABLED).unwrap_or(&current) == latest.file_name {
+        return Ok(false);
+    }
+    let dir = item.path.parent().ok_or("File has no folder")?;
+    install(dir, latest, Some(&item.path))?;
+    Ok(true)
+}
+
+/// Reduces a project's Markdown/HTML description to readable plain text.
+pub fn plain_text(markdown: &str) -> String {
+    let mut no_tags = String::new();
+    let mut in_tag = false;
+    let mut chars = markdown.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '<' if chars.peek().is_some_and(|n| n.is_ascii_alphabetic() || *n == '/' || *n == '!') => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => no_tags.push(c),
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    let mut blank = true;
+    for line in no_tags.lines() {
+        let line = strip_links(line);
+        let line = line.trim().trim_start_matches(['#', '>']).trim().replace("**", "").replace('`', "");
+        let rule = !line.is_empty() && line.chars().all(|c| "-=*_| :".contains(c));
+        if line.is_empty() || rule {
+            if !blank {
+                out.push('\n');
+                blank = true;
+            }
+            continue;
+        }
+        out.push_str(&line);
+        out.push('\n');
+        blank = false;
+    }
+    out.trim().to_string()
+}
+
+/// Drops images and turns `[label](url)` into `label`.
+fn strip_links(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(start) = rest.find('[') {
+        let image = rest[..start].ends_with('!');
+        let Some(mid) = rest[start..].find("](").map(|i| start + i) else { break };
+        let Some(end) = rest[mid..].find(')').map(|i| mid + i) else { break };
+        out.push_str(&rest[..start - usize::from(image)]);
+        if !image {
+            out.push_str(&rest[start + 1..mid]);
+        }
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("greenlauncher-content-{name}-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn scans_and_toggles_files() {
+        let dir = temp("toggle");
+        fs::write(dir.join("Sodium.jar"), b"x").unwrap();
+        fs::write(dir.join("old.zip.disabled"), b"x").unwrap();
+        fs::write(dir.join("notes.txt"), b"x").unwrap();
+        let list = scan(&dir);
+        assert_eq!(list.iter().map(|l| (l.title.as_str(), l.enabled)).collect::<Vec<_>>(), [("old", false), ("Sodium", true)]);
+
+        let off = set_enabled(&dir.join("Sodium.jar"), false).unwrap();
+        assert!(off.ends_with("Sodium.jar.disabled") && off.exists());
+        assert_eq!(set_enabled(&off, true).unwrap(), dir.join("Sodium.jar"));
+        // Never overwrites a file that is already there.
+        fs::write(dir.join("old.zip"), b"y").unwrap();
+        assert!(set_enabled(&dir.join("old.zip.disabled"), true).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "talks to the real Modrinth API"]
+    fn live_browse_install_identify() {
+        let target = Target { mc_version: "1.21.1".into(), loader: Some("fabric") };
+        let (hits, total) = search(&target, Kind::Mod, "", "relevance", 0).unwrap();
+        assert_eq!(hits.len(), PAGE_SIZE);
+        assert!(total > PAGE_SIZE);
+        let (next, _) = search(&target, Kind::Mod, "", "relevance", PAGE_SIZE).unwrap();
+        assert_ne!(next[0].project_id, hits[0].project_id);
+
+        let info = project("appleskin").unwrap();
+        assert!(!info.body.is_empty() && !info.icon_url.is_empty());
+        let list = versions(&target, &info.id).unwrap();
+        let dir = temp("live");
+        let oldest = list.last().unwrap();
+        let file = install(&dir, oldest, None).unwrap();
+        let off = set_enabled(&file, false).unwrap();
+
+        let mut items = scan(&dir);
+        identify(&mut items).unwrap();
+        assert_eq!((items[0].title.as_str(), items[0].provider(), items[0].enabled), (info.title.as_str(), "Modrinth", false));
+        assert_eq!(items[0].version, oldest.number);
+        assert_eq!(items[0].path, off);
+
+        assert!(update(&target, &items[0]).unwrap());
+        let after = scan(&dir);
+        assert_eq!(after.len(), 1);
+        assert!(!after[0].enabled, "an update must not switch a disabled file back on");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prefers_releases() {
+        let v = |id: &str, channel: &str| Version { id: id.into(), channel: channel.into(), ..Default::default() };
+        assert_eq!(preferred(&[v("b", "beta"), v("r", "release")]).unwrap().id, "r");
+        assert_eq!(preferred(&[v("b", "beta")]).unwrap().id, "b");
+        assert!(preferred(&[]).is_none());
+    }
+
+    #[test]
+    fn simplifies_descriptions() {
+        let md = "# Title\n\n![banner](https://x/y.png)\n<p align=\"center\">Fast **mod**</p>\n---\nSee [the wiki](https://w) now. 2 < 3";
+        assert_eq!(plain_text(md), "Title\n\nFast mod\n\nSee the wiki now. 2 < 3");
+    }
 }

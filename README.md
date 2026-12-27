@@ -9,11 +9,14 @@ Not affiliated with Mojang or Microsoft. Minecraft is a trademark of Mojang AB.
 - Instance grid with collapsible groups and search
 - Independent versions, mods and saves for every instance
 - Fabric and Forge loader support
-- Modrinth search and install for mods, resource packs and shaders
+- Instance window with mods, resource packs, shaders, notes, worlds, screenshots and logs
+- Built-in Modrinth browser with required-dependency handling, updates and version switching
+- Enable, disable and add your own mod files
+- Per-instance memory, Java, window, account, auto-join server, commands and environment variables
 - Automatic Java runtime download
 - Offline accounts
 - OLED, Graphite and Light themes
-- Memory, Java and SOCKS5 / HTTP proxy settings
+- SOCKS5 / HTTP proxy support
 - Desktop shortcuts that launch an instance directly
 
 ## Download
