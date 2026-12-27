@@ -298,6 +298,7 @@ impl App {
     fn show_console(&mut self, title: &str) {
         self.console.open = true;
         self.console.title = format!("GreenLauncher Console - {title}");
+        self.focus_window("console");
     }
 
     fn launch(&mut self, id: &str) {
@@ -422,11 +423,21 @@ impl App {
         });
     }
 
+    /// Brings an already open window to the front.
+    fn focus_window(&self, name: &str) {
+        let id = egui::ViewportId::from_hash_of(name);
+        self.ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Minimized(false));
+        self.ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+    }
+
     fn open_edit(&mut self, id: String) {
-        // Leave a window that is in the middle of a download alone.
-        if !self.edit.as_ref().is_some_and(|d| d.busy || d.id == id) {
-            self.edit = Some(Editor::new(id));
+        match &mut self.edit {
+            Some(d) if d.id == id => {}
+            // Leave a window that is in the middle of a download alone.
+            Some(d) if d.busy => d.status = "Finish this before editing another instance.".into(),
+            _ => self.edit = Some(Editor::new(id)),
         }
+        self.focus_window("editor");
     }
     /// Actions shared by the sidebar and the context menu.
     fn instance_actions(&mut self, ui: &mut egui::Ui, inst: &Instance) {

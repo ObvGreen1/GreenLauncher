@@ -168,7 +168,7 @@ impl App {
         if self.settings_draft.is_none() {
             self.settings_draft = Some(self.settings.clone());
         }
-        self.ctx.send_viewport_cmd_to(viewport(), egui::ViewportCommand::Focus);
+        self.focus_window("settings");
     }
 
     pub(super) fn settings_window(&mut self, ctx: &egui::Context) {
