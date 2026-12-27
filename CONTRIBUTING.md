@@ -65,7 +65,7 @@ Keep the OLED theme true black, and check new UI in the other themes too.
 
 ## Releasing (maintainers)
 
-1. Set the new version in `Cargo.toml`, run `cargo build`, and commit `Cargo.toml` and `Cargo.lock`.
+1. Add the changes to `CHANGELOGS.md`, set the new version in `Cargo.toml`, run `cargo build`, and commit `Cargo.toml` and `Cargo.lock`.
 2. Tag that commit and push the tag, for example `git tag v1.0.1` then `git push origin v1.0.1`.
 
 GitHub Actions tests, builds and publishes the Windows release.
