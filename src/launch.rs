@@ -112,7 +112,7 @@ fn build_command(inst: &Instance, account: &Account, settings: &Settings, versio
     vars.insert("version_type", root["type"].as_str().unwrap_or("release").into());
     vars.insert("game_directory", path(inst.minecraft_dir()));
     vars.insert("assets_root", path(inst.assets_dir()));
-    vars.insert("game_assets", path(inst.assets_dir()));
+    vars.insert("game_assets", path(game::legacy_assets_dir(inst, version).unwrap_or_else(|| inst.assets_dir())));
     vars.insert("assets_index_name", root["assetIndex"]["id"].as_str().unwrap_or_default().into());
     vars.insert("launcher_name", "GreenLauncher".into());
     vars.insert("launcher_version", "1.0.0".into());
@@ -131,11 +131,26 @@ fn build_command(inst: &Instance, account: &Account, settings: &Settings, versio
     args.extend(split_args(&settings.custom_java_args));
     args.push("-Dorg.lwjgl.opengl.Display.allowSoftwareOpenGL=true".into());
     args.extend(substitute(&jvm, &vars));
-    args.push(version["mainClass"].as_str().ok_or("Version has no mainClass")?.into());
+    args.extend(game::log_config(inst, root)?);
+    let main_class = version["mainClass"].as_str().ok_or("Version has no mainClass")?;
+    // Windows limits a command line to 32,767 characters, which long folders and many
+    // libraries can exceed. Java 9 and newer can read the options from a file instead.
+    let length: usize = args.iter().map(|a| a.len() + 3).sum();
+    if length > 30_000 && game::required_major(Some(root), &inst.mc_version) >= 9 {
+        let file = inst.dir().join("launch-args.txt");
+        std::fs::write(&file, argument_file(&args)).map_err(|e| format!("{}: {e}", file.display()))?;
+        args = vec![format!("@{}", file.display())];
+    }
+    args.push(main_class.into());
     args.extend(substitute(&game_args, &vars));
     let quick_play = chain.iter().any(|v| v["arguments"]["game"].to_string().contains("quickPlayMultiplayer"));
     args.extend(extra_game_args(settings, &inst.overrides.join_server, quick_play));
     Ok((java, args))
+}
+
+/// Java's @-file format: one quoted argument per line.
+fn argument_file(args: &[String]) -> String {
+    args.iter().map(|a| format!("\"{}\"\n", a.replace('\\', "\\\\").replace('"', "\\\""))).collect()
 }
 
 /// Window size and auto-join arguments.
@@ -397,6 +412,11 @@ mod tests {
         s.window.fullscreen = true;
         assert_eq!(extra_game_args(&s, "mc.example.net", false), ["--fullscreen", "--server", "mc.example.net", "--port", "25565"]);
         assert_eq!(parse_env("A=1\n# B=2\n\n C = x=y \n=bad"), [("A".into(), "1".into()), ("C".into(), "x=y".into())]);
+    }
+
+    #[test]
+    fn quotes_argument_files() {
+        assert_eq!(argument_file(&[r"C:\a b".into(), "x\"y".into()]), "\"C:\\\\a b\"\n\"x\\\"y\"\n");
     }
 
     #[test]

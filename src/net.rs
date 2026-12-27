@@ -57,10 +57,62 @@ fn slot() -> &'static RwLock<ureq::Agent> {
 }
 
 fn builder() -> ureq::AgentBuilder {
-    ureq::AgentBuilder::new()
+    let builder = ureq::AgentBuilder::new()
         .user_agent(UA)
+        // One per download thread; the default of 1 means a new TLS handshake for most files.
+        .max_idle_connections_per_host(16)
         .timeout_connect(Duration::from_secs(20))
-        .timeout_read(Duration::from_secs(60))
+        .timeout_read(Duration::from_secs(60));
+    // Windows' own TLS, as browsers use: it trusts the certificates that antivirus and
+    // filtering software install, and tolerates servers that hang up without a TLS goodbye.
+    // Every download is length and hash checked, so a cut connection is still noticed.
+    #[cfg(windows)]
+    if let Ok(tls) = native_tls::TlsConnector::new() {
+        return builder.tls_connector(std::sync::Arc::new(tls));
+    }
+    builder
+}
+
+const ATTEMPTS: u32 = 5;
+
+/// Whether asking again could help.
+enum Failure {
+    Permanent(String),
+    Transient(String),
+}
+
+impl Failure {
+    fn from_ureq(error: ureq::Error, url: &str) -> Self {
+        match error {
+            ureq::Error::Status(code, _) => {
+                let message = format!("HTTP {code} for {url}");
+                if code == 408 || code == 429 || code >= 500 {
+                    Failure::Transient(message)
+                } else {
+                    Failure::Permanent(message)
+                }
+            }
+            other => Failure::Transient(other.to_string()),
+        }
+    }
+}
+
+/// Runs `work` again after a short pause while the failure looks temporary.
+fn retry<T>(mut work: impl FnMut() -> std::result::Result<T, Failure>) -> Result<T> {
+    let mut pause = Duration::from_millis(400);
+    let mut attempt = 1;
+    loop {
+        match work() {
+            Ok(value) => return Ok(value),
+            Err(Failure::Permanent(e)) => return Err(e),
+            Err(Failure::Transient(e)) if attempt == ATTEMPTS => return Err(format!("{e} (tried {ATTEMPTS} times)")),
+            Err(Failure::Transient(_)) => {
+                std::thread::sleep(pause);
+                pause *= 2;
+                attempt += 1;
+            }
+        }
+    }
 }
 
 /// Proxy value used to detect when cached answers must be thrown away.
@@ -218,7 +270,7 @@ enum Fetch {
     NotModified,
 }
 
-fn fetch(url: &str, cached: Option<&Entry>) -> Result<Fetch> {
+fn fetch(url: &str, cached: Option<&Entry>) -> std::result::Result<Fetch, Failure> {
     let agent = slot().read().unwrap().clone();
     let mut request = agent.get(url);
     if let Some(entry) = cached {
@@ -232,8 +284,7 @@ fn fetch(url: &str, cached: Option<&Entry>) -> Result<Fetch> {
     match request.call() {
         Ok(response) => Ok(Fetch::Response(response)),
         Err(ureq::Error::Status(304, _)) if cached.is_some() => Ok(Fetch::NotModified),
-        Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {code} for {url}")),
-        Err(other) => Err(other.to_string()),
+        Err(other) => Err(Failure::from_ureq(other, url)),
     }
 }
 
@@ -262,9 +313,23 @@ fn cached_bytes(url: &str, limit: u64, fresh: bool, icon: bool) -> Result<Vec<u8
         }
         return Ok(body);
     }
-    let response = match fetch(url, entry.as_ref())? {
-        Fetch::NotModified => {
-            let mut entry = entry.unwrap();
+    // The body is read inside the retry, since connections often drop part way.
+    let answer = retry(|| match fetch(url, entry.as_ref())? {
+        Fetch::NotModified => Ok(None),
+        Fetch::Response(response) => {
+            let headers = (
+                response.header("ETag").map(str::to_string),
+                response.header("Last-Modified").map(str::to_string),
+                no_store(&response),
+            );
+            let body = read_body(response, limit, url).map_err(Failure::Transient)?;
+            Ok(Some((headers, body)))
+        }
+    });
+    let (headers, body) = match answer {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            let mut entry = entry.ok_or(format!("Unexpected 'not modified' for {url}"))?;
             entry.expires = now + lifetime;
             remember(url, entry.clone());
             if entry.body.len() as u64 > limit {
@@ -272,14 +337,9 @@ fn cached_bytes(url: &str, limit: u64, fresh: bool, icon: bool) -> Result<Vec<u8
             }
             return Ok(entry.body);
         }
-        Fetch::Response(response) => response,
+        // An old answer is better than none when the network is down.
+        Err(e) => return entry.map(|old| old.body).filter(|b| b.len() as u64 <= limit).ok_or(e),
     };
-    let headers = (
-        response.header("ETag").map(str::to_string),
-        response.header("Last-Modified").map(str::to_string),
-        no_store(&response),
-    );
-    let body = read_body(response, limit, url)?;
     if !headers.2 {
         remember(url, Entry {
             body: body.clone(),
@@ -290,15 +350,6 @@ fn cached_bytes(url: &str, limit: u64, fresh: bool, icon: bool) -> Result<Vec<u8
     }
     Ok(body)
 }
-
-fn get(url: &str) -> Result<ureq::Response> {
-    let agent = slot().read().unwrap().clone();
-    agent.get(url).call().map_err(|e| match e {
-        ureq::Error::Status(code, _) => format!("HTTP {code} for {url}"),
-        other => other.to_string(),
-    })
-}
-
 pub fn get_string(url: &str) -> Result<String> {
     String::from_utf8(cached_bytes(url, MAX_TEXT, false, false)?).map_err(|e| format!("Bad text from {url}: {e}"))
 }
@@ -319,55 +370,108 @@ pub fn get_bytes(url: &str, limit: u64) -> Result<Vec<u8>> {
 
 pub fn post_json(url: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
     let agent = slot().read().unwrap().clone();
-    let response = agent.post(url).set("Content-Type", "application/json").send_string(&body.to_string()).map_err(|e| e.to_string())?;
-    let text = response.into_string().map_err(|e| e.to_string())?;
+    let text = retry(|| {
+        let response = agent
+            .post(url)
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string())
+            .map_err(|e| Failure::from_ureq(e, url))?;
+        response.into_string().map_err(|e| Failure::Transient(e.to_string()))
+    })?;
     serde_json::from_str(&text).map_err(|e| format!("Bad JSON from {url}: {e}"))
 }
-
 pub fn post_form(url: &str, fields: &[(&str, &str)]) -> Result<String> {
     let agent = slot().read().unwrap().clone();
     agent.post(url).send_form(fields).map_err(|e| e.to_string())?.into_string().map_err(|e| e.to_string())
 }
 
-/// Downloads to a unique temporary file, then renames, so a partial file is never left in place.
-pub fn download(url: &str, target: &Path, progress: &dyn Fn(f32)) -> Result<()> {
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let parent = target.parent().ok_or("Download target has no parent")?;
-    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let response = get(url)?;
-    let total: u64 = response.header("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let tmp = target.with_extension(format!("part{}", COUNTER.fetch_add(1, Ordering::Relaxed)));
-    let copy = || -> std::io::Result<()> {
-        let mut reader = response.into_reader();
-        let mut file = fs::File::create(&tmp)?;
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut done = 0u64;
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            file.write_all(&buf[..n])?;
-            done += n as u64;
-            if total > 0 {
-                progress(done as f32 / total as f32);
-            }
-        }
-        if total > 0 && done < total {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "download was cut short"));
-        }
-        drop(file);
-        fs::rename(&tmp, target)
-    };
-    copy().map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("{url}: {e}")
-    })
+/// What a downloaded file must look like. Unknown properties are not checked.
+#[derive(Default, Clone, Copy)]
+pub struct Expected<'a> {
+    pub size: Option<u64>,
+    pub sha1: Option<&'a str>,
+    pub sha256: Option<&'a str>,
 }
 
+impl Expected<'_> {
+    /// Cheap check of a file already on disk: present, and the right size if that is known.
+    pub fn present(&self, path: &Path) -> bool {
+        fs::metadata(path).is_ok_and(|m| m.is_file() && self.size.is_none_or(|size| m.len() == size))
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// One attempt at fetching `url` into `tmp`.
+fn download_once(url: &str, tmp: &Path, expected: &Expected, progress: &dyn Fn(f32)) -> std::result::Result<(), Failure> {
+    let agent = slot().read().unwrap().clone();
+    let response = agent.get(url).call().map_err(|e| Failure::from_ureq(e, url))?;
+    let total: u64 = response.header("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let network = |e: std::io::Error| Failure::Transient(format!("{url}: {e}"));
+    let disk = |e: std::io::Error| Failure::Permanent(format!("{}: {e}", tmp.display()));
+    let mut reader = response.into_reader();
+    let mut file = fs::File::create(tmp).map_err(disk)?;
+    let (mut sha1, mut sha256) = (sha1::Sha1::new(), Sha256::new());
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut done = 0u64;
+    loop {
+        let n = reader.read(&mut buf).map_err(network)?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n]).map_err(disk)?;
+        if expected.sha1.is_some() {
+            sha1.update(&buf[..n]);
+        }
+        if expected.sha256.is_some() {
+            sha256.update(&buf[..n]);
+        }
+        done += n as u64;
+        if total > 0 {
+            progress(done as f32 / total as f32);
+        }
+    }
+    let damaged = |what: &str| Err(Failure::Transient(format!("{url}: {what}")));
+    if (total > 0 && done < total) || expected.size.is_some_and(|size| size != done) {
+        return damaged("the download was cut short");
+    }
+    if expected.sha1.is_some_and(|want| !hex(&sha1.finalize()).eq_ignore_ascii_case(want))
+        || expected.sha256.is_some_and(|want| !hex(&sha256.finalize()).eq_ignore_ascii_case(want))
+    {
+        return damaged("the download arrived damaged");
+    }
+    Ok(())
+}
+
+/// Downloads with retries to a temporary file, then renames, so a partial or damaged
+/// file is never left in place.
+pub fn download_checked(url: &str, target: &Path, expected: Expected, progress: &dyn Fn(f32)) -> Result<()> {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let parent = target.parent().ok_or("Download target has no parent")?;
+    fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let tmp = target.with_extension(format!("part{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
+    let result = retry(|| download_once(url, &tmp, &expected, progress)).and_then(|()| {
+        fs::rename(&tmp, target).or_else(|e| {
+            // Another download of the same file may have finished first and be in use.
+            if expected.size.is_some() && expected.present(target) {
+                Ok(())
+            } else {
+                Err(format!("Cannot write {}: {e}", target.display()))
+            }
+        })
+    });
+    let _ = fs::remove_file(&tmp);
+    result
+}
+
+pub fn download(url: &str, target: &Path, progress: &dyn Fn(f32)) -> Result<()> {
+    download_checked(url, target, Expected::default(), progress)
+}
 #[cfg(test)]
 mod tests {
-    use super::{cache_map, parse_proxy_server, paths, remember, stored, ttl, Entry};
+    use super::{cache_map, download_checked, parse_proxy_server, paths, remember, stored, ttl, Entry, Expected};
     use crate::cache;
     use std::time::Duration;
 
@@ -399,6 +503,38 @@ mod tests {
         assert_ne!(b, d);
         assert_eq!(a.extension().unwrap(), "body");
         assert_eq!(b.extension().unwrap(), "meta");
+    }
+
+    /// A local server that hangs up part way through its first `broken` answers.
+    fn flaky_server(broken: usize) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (i, stream) in listener.incoming().flatten().enumerate() {
+                let mut stream = stream;
+                let _ = stream.read(&mut [0u8; 2048]);
+                let body: &[u8] = if i < broken { b"hel" } else { b"hello" };
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(body);
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn retries_dropped_downloads_and_rejects_damaged_files() {
+        let dir = std::env::temp_dir().join(format!("greenlauncher-net-{}", uuid::Uuid::new_v4().simple()));
+        let target = dir.join("file");
+        let good = Expected { size: Some(5), sha1: Some("aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"), sha256: None };
+        download_checked(&flaky_server(2), &target, good, &|_| {}).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"hello");
+
+        std::fs::remove_file(&target).unwrap();
+        let wrong = Expected { sha1: Some("0000000000000000000000000000000000000000"), ..good };
+        assert!(download_checked(&flaky_server(0), &target, wrong, &|_| {}).unwrap_err().contains("damaged"));
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "nothing may be left behind");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

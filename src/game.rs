@@ -1,7 +1,7 @@
 //! Mojang metadata, game downloads, Java runtimes and mod loaders.
 
 use crate::data::{self, Instance, Settings};
-use crate::net::{self, Result};
+use crate::net::{self, Expected, Result};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -79,6 +79,29 @@ fn file_stamp(path: &Path) -> Option<(u64, u64)> {
     Some((m.len(), m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64))
 }
 
+/// Writes through a temporary file, so a crash cannot leave half a file behind.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    fs::create_dir_all(path.parent().ok_or("File has no folder")?).map_err(err)?;
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, path)).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })
+}
+
+/// Size and hash as Mojang's metadata lists them.
+fn expected(info: &Value) -> Expected<'_> {
+    Expected { size: info["size"].as_u64().filter(|s| *s > 0), sha1: info["sha1"].as_str().filter(|s| s.len() == 40), sha256: None }
+}
+
+/// Downloads `url` unless a file of the expected size is already there.
+fn ensure_file(url: &str, target: &Path, expected: Expected, progress: &dyn Fn(f32)) -> Result<()> {
+    if expected.present(target) {
+        return Ok(());
+    }
+    net::download_checked(url, target, expected, progress)
+}
+
 /// Reads a version json from the instance, fetching it from Mojang if it is missing.
 /// Parsed files are kept in memory until their size or modification time changes.
 pub fn load_version(inst: &Instance, id: &str) -> Result<Value> {
@@ -88,16 +111,18 @@ pub fn load_version(inst: &Instance, id: &str) -> Result<Value> {
             return Ok(cached.json.clone());
         }
     }
-    let json = if path.exists() {
-        parse_file(&path)?
-    } else {
-        let entry = manifest()?.into_iter().find(|e| e.id == id).ok_or(format!("Unknown Minecraft version: {id}"))?;
-        let body = net::get_string(&entry.url)?;
-        fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
-        fs::write(&path, &body).map_err(err)?;
-        serde_json::from_str(&body).map_err(err)?
-    };
-    if let Some(stamp) = file_stamp(&path) {
+    // A damaged file is fetched again if Mojang publishes it.
+    let readable = if path.exists() { parse_file(&path) } else { Err(format!("Unknown Minecraft version: {id}")) };
+    let json = match readable {
+        Ok(json) => json,
+        Err(problem) => {
+            let Some(entry) = manifest()?.into_iter().find(|e| e.id == id) else { return Err(problem) };
+            let body = net::get_string(&entry.url)?;
+            let json = serde_json::from_str(&body).map_err(err)?;
+            write_atomic(&path, body.as_bytes())?;
+            json
+        }
+    };    if let Some(stamp) = file_stamp(&path) {
         version_cache().write().unwrap().insert(path, CachedVersion { stamp, json: json.clone() });
     }
     Ok(json)
@@ -118,10 +143,9 @@ pub fn chain(inst: &Instance, version: &Value) -> Result<Vec<Value>> {
 pub fn ensure_vanilla(inst: &Instance, progress: Progress) -> Result<()> {
     let json = load_version(inst, &inst.mc_version)?;
     let jar = inst.versions_dir().join(&inst.mc_version).join(format!("{}.jar", inst.mc_version));
-    if let Some(url) = json["downloads"]["client"]["url"].as_str() {
-        if !jar.exists() {
-            net::download(url, &jar, progress)?;
-        }
+    let client = &json["downloads"]["client"];
+    if let Some(url) = client["url"].as_str() {
+        ensure_file(url, &jar, expected(client), progress)?;
     }
     Ok(())
 }
@@ -212,22 +236,16 @@ pub fn ensure_libraries(inst: &Instance, version: &Value, progress: Progress) ->
             let name = lib["name"].as_str().ok_or("Library without a name")?;
             let path = maven_path(name, None)?;
             let target = inst.libraries_dir().join(&path);
-            if !target.exists() {
-                if let Some(url) = library_url(lib, &path) {
-                    net::download(&url, &target, &|_| {})?;
-                }
+            if let Some(url) = library_url(lib, &path) {
+                ensure_file(&url, &target, expected(&lib["downloads"]["artifact"]), &|_| {})?;
             }
             if let Some(cls) = natives_classifier(lib) {
                 // Old style: a separate natives jar listed on the library.
                 let path = maven_path(name, Some(&cls))?;
                 let jar = inst.libraries_dir().join(&path);
-                if !jar.exists() {
-                    let url = lib["downloads"]["classifiers"][cls.as_str()]["url"]
-                        .as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("https://libraries.minecraft.net/{path}"));
-                    net::download(&url, &jar, &|_| {})?;
-                }
+                let info = &lib["downloads"]["classifiers"][cls.as_str()];
+                let url = info["url"].as_str().map_or_else(|| format!("https://libraries.minecraft.net/{path}"), str::to_string);
+                ensure_file(&url, &jar, expected(info), &|_| {})?;
                 extract_natives(&jar, &inst.natives_dir())?;
             } else if classifier(name) == Some("natives-windows") && target.exists() {
                 // New style (1.19+): the library itself is the x64 natives jar.
@@ -238,54 +256,125 @@ pub fn ensure_libraries(inst: &Instance, version: &Value, progress: Progress) ->
     Ok(())
 }
 
-pub fn ensure_assets(inst: &Instance, version: &Value, progress: Progress) -> Result<()> {
-    let chain = chain(inst, version)?;
-    let asset_index = chain.iter().find_map(|v| v.get("assetIndex")).ok_or("No assetIndex found")?;
-    let id = asset_index["id"].as_str().ok_or("Asset index without an id")?;
-    let index_file = inst.assets_dir().join("indexes").join(format!("{id}.json"));
-    if !index_file.exists() {
-        let url = asset_index["url"].as_str().ok_or("Asset index without a url")?;
-        net::download(url, &index_file, &|_| {})?;
+/// The asset index of a version, downloaded again if it is damaged.
+fn asset_index(inst: &Instance, info: &Value) -> Result<Value> {
+    let id = info["id"].as_str().ok_or("Asset index without an id")?;
+    let file = inst.assets_dir().join("indexes").join(format!("{id}.json"));
+    if expected(info).present(&file) {
+        if let Ok(index) = parse_file(&file) {
+            return Ok(index);
+        }
     }
-    let index = parse_file(&index_file)?;
+    let url = info["url"].as_str().ok_or("Asset index without a url")?;
+    net::download_checked(url, &file, expected(info), &|_| {})?;
+    parse_file(&file)
+}
+
+/// Versions before 1.7.3 read sounds by file name instead of from the hashed store.
+pub fn legacy_assets_dir(inst: &Instance, version: &Value) -> Option<PathBuf> {
+    let chain = chain(inst, version).ok()?;
+    let info = chain.iter().find_map(|v| v.get("assetIndex"))?;
+    let index = asset_index(inst, info).ok()?;
+    if index["map_to_resources"] == true {
+        Some(inst.minecraft_dir().join("resources"))
+    } else if index["virtual"] == true {
+        Some(inst.assets_dir().join("virtual").join(info["id"].as_str()?))
+    } else {
+        None
+    }
+}
+
+/// Lays the hashed objects out under their real names.
+fn copy_legacy_assets(index: &Value, objects: &Path, dir: &Path) -> Result<()> {
+    for (name, object) in index["objects"].as_object().into_iter().flatten() {
+        let safe = Path::new(name).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+        let Some(hash) = object["hash"].as_str().filter(|h| h.len() == 40 && safe) else { continue };
+        let target = dir.join(name);
+        if !target.exists() {
+            fs::create_dir_all(target.parent().ok_or("Asset without a folder")?).map_err(err)?;
+            fs::copy(objects.join(&hash[..2]).join(hash), &target).map_err(|e| format!("{name}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn ensure_assets(inst: &Instance, version: &Value, progress: Progress) -> Result<()> {
+    let chain_list = chain(inst, version)?;
+    let info = chain_list.iter().find_map(|v| v.get("assetIndex")).ok_or("No assetIndex found")?;
+    let index = asset_index(inst, info)?;
     let objects_dir = inst.assets_dir().join("objects");
-    let missing: Vec<String> = index["objects"]
+    let path_of = |hash: &str| objects_dir.join(&hash[..2]).join(hash);
+    let missing: Vec<(String, u64)> = index["objects"]
         .as_object()
         .ok_or("Asset index without objects")?
         .values()
-        .filter_map(|o| o["hash"].as_str())
-        .filter(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        .filter(|h| !objects_dir.join(&h[..2]).join(h).exists())
-        .map(str::to_string)
+        .filter_map(|o| Some((o["hash"].as_str()?, o["size"].as_u64()?)))
+        .filter(|(h, _)| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .filter(|(h, size)| !Expected { size: Some(*size), ..Default::default() }.present(&path_of(h)))
+        .map(|(h, size)| (h.to_string(), size))
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
 
+    // One bad file must not stop the rest; only a dead connection ends the run early.
+    const GIVE_UP: usize = 20;
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    let failure: Mutex<Option<String>> = Mutex::new(None);
+    let failures: Mutex<Vec<String>> = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..8 {
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= missing.len() || failure.lock().unwrap().is_some() {
+                if i >= missing.len() || failures.lock().unwrap().len() >= GIVE_UP {
                     break;
                 }
-                let h = &missing[i];
-                let url = format!("https://resources.download.minecraft.net/{}/{h}", &h[..2]);
-                if let Err(e) = net::download(&url, &objects_dir.join(&h[..2]).join(h), &|_| {}) {
-                    *failure.lock().unwrap() = Some(e);
+                let (hash, size) = &missing[i];
+                let url = format!("https://resources.download.minecraft.net/{}/{hash}", &hash[..2]);
+                let want = Expected { size: Some(*size), sha1: Some(hash), sha256: None };
+                if let Err(e) = net::download_checked(&url, &path_of(hash), want, &|_| {}) {
+                    failures.lock().unwrap().push(e);
                 }
                 let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                 progress(n as f32 / missing.len() as f32);
             });
         }
     });
-    match failure.into_inner().unwrap() {
-        Some(e) => Err(e),
-        None => Ok(()),
+    let failures = failures.into_inner().unwrap();
+    if let Some(first) = failures.first() {
+        return Err(format!(
+            "{} game file(s) could not be downloaded. Check your connection and launch again; finished files are kept.\n\n{first}",
+            failures.len()
+        ));
     }
+    if let Some(dir) = legacy_assets_dir(inst, version) {
+        copy_legacy_assets(&index, &objects_dir, &dir)?;
+    }
+    Ok(())
 }
 
+/// Plain text output, which the console can show, instead of Mojang's XML events.
+fn readable_log_config(xml: &str) -> String {
+    let plain = r#"<PatternLayout pattern="[%d{HH:mm:ss}] [%t/%level]: %msg{nolookups}%n"/>"#;
+    ["<XMLLayout />", "<XMLLayout/>", "<LegacyXMLLayout />", "<LegacyXMLLayout/>"].iter().fold(xml.to_string(), |x, tag| x.replace(tag, plain))
+}
+
+/// Mojang's logging setup, which closes the Log4Shell hole in old versions.
+/// Returns the Java argument that selects it, or None for versions without one.
+pub fn log_config(inst: &Instance, root: &Value) -> Result<Option<String>> {
+    let client = &root["logging"]["client"];
+    let file = &client["file"];
+    let (Some(argument), Some(url), Some(id)) = (client["argument"].as_str(), file["url"].as_str(), file["id"].as_str()) else {
+        return Ok(None);
+    };
+    if id.contains(['/', '\\']) || id.contains("..") {
+        return Err(format!("Bad log config name: {id}"));
+    }
+    let dir = inst.assets_dir().join("log_configs");
+    let original = dir.join(id);
+    ensure_file(url, &original, expected(file), &|_| {})?;
+    let adjusted = dir.join(format!("greenlauncher-{id}"));
+    write_atomic(&adjusted, readable_log_config(&fs::read_to_string(&original).map_err(err)?).as_bytes())?;
+    Ok(Some(argument.replace("${path}", &adjusted.to_string_lossy())))
+}
 /// Library jars (loader versions override vanilla ones) followed by the client jar.
 pub fn classpath(inst: &Instance, version: &Value) -> Result<String> {
     let chain = chain(inst, version)?;
@@ -319,7 +408,8 @@ pub fn classpath(inst: &Instance, version: &Value) -> Result<String> {
     let vanilla = inst.versions_dir().join(&inst.mc_version).join(format!("{}.jar", inst.mc_version));
     if !jar.exists() && vanilla.exists() {
         fs::create_dir_all(jar.parent().unwrap()).map_err(err)?;
-        if fs::copy(&vanilla, &jar).is_err() {
+        let staged = jar.with_extension("copying");
+        if fs::copy(&vanilla, &staged).and_then(|_| fs::rename(&staged, &jar)).is_err() {
             jar = vanilla;
         }
     }
@@ -404,7 +494,8 @@ pub fn resolve_java(inst: &Instance, settings: &Settings, major: u32, progress: 
     ))?;
     let link = meta[0]["binary"]["package"]["link"].as_str().ok_or(format!("No Adoptium JRE found for Java {major}"))?;
     let archive = dir.join("jre.zip");
-    net::download(link, &archive, progress)?;
+    let checksum = meta[0]["binary"]["package"]["checksum"].as_str();
+    net::download_checked(link, &archive, Expected { sha256: checksum, ..Default::default() }, progress)?;
     unzip(&archive, &dir)?;
     fs::write(&marker, "").map_err(err)?;
     let _ = fs::remove_file(&archive);
@@ -471,12 +562,23 @@ pub fn install_forge(inst: &Instance, settings: &Settings, wanted: &str, progres
     if !profiles.exists() {
         fs::write(&profiles, r#"{"profiles":{}}"#).map_err(err)?;
     }
-    let mut cmd = Command::new(java);
-    cmd.arg("-jar").arg(&installer).arg("--installClient").arg(inst.minecraft_dir()).current_dir(inst.minecraft_dir());
-    let out = hide_window(&mut cmd).output().map_err(err)?;
-    let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    if !out.status.success() {
-        return Err(format!("Forge installer failed ({}):\n{log}", out.status));
+    let run = || -> Result<(std::process::ExitStatus, String)> {
+        let mut cmd = Command::new(&java);
+        cmd.arg("-jar").arg(&installer).arg("--installClient").arg(inst.minecraft_dir()).current_dir(inst.minecraft_dir());
+        let out = hide_window(&mut cmd).output().map_err(err)?;
+        let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        Ok((out.status, log))
+    };
+    let (mut status, mut log) = run()?;
+    if !status.success() {
+        // The installer downloads on its own, without retries, and keeps what it finished.
+        (status, log) = run()?;
+    }
+    if !status.success() {
+        // A damaged installer would fail forever, so the next try downloads it afresh.
+        let _ = fs::remove_file(&installer);
+        let start = log.char_indices().rev().nth(3000).map_or(0, |(i, _)| i);
+        return Err(format!("Forge installer failed ({status}):\n{}", &log[start..]));
     }
     let mut id = format!("{}-forge-{loader}", inst.mc_version);
     if !version_json_path(inst, &id).exists() {
@@ -518,6 +620,12 @@ mod tests {
         assert!(!rules_allow(&json!({"rules":[{"action":"allow","features":{"is_demo_user":true}}]})));
         assert!(rules_allow(&json!({})));
         assert_eq!(natives_classifier(&json!({"natives":{"windows":"natives-windows-${arch}"}})).unwrap(), "natives-windows-64");
+    }
+
+    #[test]
+    fn log_configs_print_plain_text_without_lookups() {
+        let out = readable_log_config("<Console><XMLLayout /></Console><File><LegacyXMLLayout/></File>");
+        assert!(!out.contains("XMLLayout") && out.matches("%msg{nolookups}").count() == 2);
     }
 
     #[test]
