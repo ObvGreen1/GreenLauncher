@@ -79,6 +79,11 @@ fn customised(theme: &str, accent: &str, background: &str) -> Palette {
     p
 }
 
+/// The border drawn around hand-painted controls.
+pub fn outline(p: &Palette) -> Color32 {
+    mix(p.background, p.text, 0.24)
+}
+
 pub fn palette() -> Palette {
     let look = LOOK.read().unwrap();
     customised(&look.theme, &look.accent, &look.background)
@@ -179,13 +184,14 @@ pub fn apply(ctx: &egui::Context, s: &Settings) {
         // Only checkboxes, radios and sliders use this, so their boxes stay visible.
         w.bg_fill = p.muted.gamma_multiply(0.35);
         w.weak_bg_fill = Color32::TRANSPARENT;
-        w.bg_stroke = Stroke::NONE;
+        // Every control is outlined, so it reads as something to press.
+        w.bg_stroke = Stroke::new(1.0_f32, mix(p.background, p.text, 0.24));
         w.fg_stroke = Stroke::new(1.0_f32, p.text);
     }
     v.widgets.hovered.weak_bg_fill = p.hover;
     v.widgets.active.weak_bg_fill = p.hover;
-    v.widgets.hovered.bg_stroke = Stroke::NONE;
-    v.widgets.active.bg_stroke = Stroke::NONE;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.accent);
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
     v.widgets.open.weak_bg_fill = p.hover;
 
     v.widgets.noninteractive.bg_fill = p.panel;

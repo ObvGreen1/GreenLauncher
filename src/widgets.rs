@@ -220,8 +220,13 @@ pub fn nav_item(ui: &mut egui::Ui, p: &Palette, icon: Icon, label: &str, selecte
     let painter = ui.painter();
     if selected {
         painter.rect_filled(rect, Rounding::same(7.0), p.accent);
-    } else if response.hovered() || response.has_focus() {
-        painter.rect_filled(rect, Rounding::same(7.0), p.hover);
+    } else {
+        let hot = response.hovered() || response.has_focus();
+        if hot {
+            painter.rect_filled(rect, Rounding::same(7.0), p.hover);
+        }
+        let edge = if hot { p.accent } else { theme::outline(p) };
+        painter.rect_stroke(rect.shrink(0.5), Rounding::same(7.0), Stroke::new(1.0_f32, edge));
     }
     let icon_rect = Rect::from_center_size(egui::pos2(rect.min.x + 19.0, rect.center().y), egui::vec2(16.0, 16.0));
     let color = if selected { p.ink } else { p.accent };
@@ -351,9 +356,12 @@ pub fn tool_button(ui: &mut egui::Ui, p: &Palette, icon: Icon, label: &str) -> R
     let size = egui::vec2(galley.size().x + 44.0, 32.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-    if response.hovered() || response.has_focus() {
+    let hot = response.hovered() || response.has_focus();
+    if hot {
         ui.painter().rect_filled(rect, Rounding::same(7.0), p.hover);
     }
+    let edge = if hot { p.accent } else { theme::outline(p) };
+    ui.painter().rect_stroke(rect.shrink(0.5), Rounding::same(7.0), Stroke::new(1.0_f32, edge));
     let icon_rect = Rect::from_center_size(egui::pos2(rect.min.x + 18.0, rect.center().y), egui::vec2(16.0, 16.0));
     styled_icon(ui.painter(), icon_rect, icon, p.accent, false, p);
     let text_pos = egui::pos2(rect.min.x + 34.0, rect.center().y - galley.size().y / 2.0);
