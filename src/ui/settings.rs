@@ -2,7 +2,7 @@
 
 use super::updates::UpdateState;
 use super::{open_folder, App, LocationConfirm};
-use crate::data::{self, Behaviour, Commands, GameWindow, Instance, Memory, ProxyType, Settings};
+use crate::data::{self, Behaviour, Commands, GameWindow, Instance, Loader, Memory, ProxyType, Settings, SortBy};
 use crate::location;
 use crate::net;
 use crate::theme::{self, Palette};
@@ -203,7 +203,7 @@ impl App {
                 egui::ScrollArea::vertical().id_salt(title).auto_shrink([false, false]).show(ui, |ui| match section {
                     Section::General => general_section(ui, &mut s),
                     Section::Appearance => appearance_section(ui, &mut s),
-                    Section::Minecraft => window_fields(ui, &mut s.window),
+                    Section::Minecraft => minecraft_section(ui, &mut s),
                     Section::Java => java_section(ui, &mut s),
                     Section::Accounts => self.accounts_section(ui, &p),
                     Section::Commands => {
@@ -227,6 +227,7 @@ impl App {
                 Ok(()) => {
                     net::configure(&s.proxy);
                     theme::apply(ctx, &s.theme);
+                    ctx.set_zoom_factor(s.zoom());
                     self.settings = s;
                 }
                 Err(e) => {
@@ -347,7 +348,26 @@ impl App {
     }
 }
 
+fn minecraft_section(ui: &mut egui::Ui, s: &mut Settings) {
+    window_fields(ui, &mut s.window);
+    ui.add_space(10.0);
+    ui.label("Mod loader selected for new instances:");
+    ui.horizontal(|ui| {
+        for loader in [Loader::None, Loader::Fabric, Loader::Forge] {
+            ui.radio_value(&mut s.default_loader, loader, loader.label());
+        }
+    });
+}
+
 fn general_section(ui: &mut egui::Ui, s: &mut Settings) {
+    ui.label("Sort instances by");
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut s.sort_by, SortBy::Name, "Name");
+        ui.radio_value(&mut s.sort_by, SortBy::LastPlayed, "Last played");
+        ui.radio_value(&mut s.sort_by, SortBy::Playtime, "Playtime");
+    });
+    ui.checkbox(&mut s.show_playtime, "Show playtime");
+    ui.add_space(10.0);
     ui.checkbox(&mut s.start_minimized, "Start the launcher minimized");
     ui.add_space(6.0);
     let mut b = s.behaviour();
@@ -363,6 +383,12 @@ fn appearance_section(ui: &mut egui::Ui, s: &mut Settings) {
     ui.radio_value(&mut s.theme, "dark".to_string(), "OLED (true black)");
     ui.radio_value(&mut s.theme, "graphite".to_string(), "Graphite");
     ui.radio_value(&mut s.theme, "light".to_string(), "Light");
+    ui.add_space(10.0);
+    ui.label("Interface scale (applies when saved)");
+    let mut percent = (s.zoom() * 100.0).round();
+    if ui.add(egui::Slider::new(&mut percent, 80.0..=150.0).step_by(5.0).suffix("%")).changed() {
+        s.ui_scale = percent / 100.0;
+    }
 }
 
 fn java_section(ui: &mut egui::Ui, s: &mut Settings) {

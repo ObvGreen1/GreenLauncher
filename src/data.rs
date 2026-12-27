@@ -129,6 +129,16 @@ pub struct Overrides {
     pub join_server: String,
 }
 
+/// Order of instances inside each group.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SortBy {
+    #[default]
+    Name,
+    LastPlayed,
+    Playtime,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -152,9 +162,19 @@ pub struct Settings {
     pub check_updates: bool,
     /// A version the user chose not to be asked about again.
     pub skipped_version: String,
+    pub sort_by: SortBy,
+    /// Zoom of the whole interface; 1.0 is normal.
+    pub ui_scale: f32,
+    pub show_playtime: bool,
+    pub default_loader: Loader,
 }
 
 impl Settings {
+    /// The interface scale, kept within a usable range even if the file was edited.
+    pub fn zoom(&self) -> f32 {
+        if self.ui_scale.is_finite() { self.ui_scale.clamp(0.8, 1.5) } else { 1.0 }
+    }
+
     pub fn behaviour(&self) -> Behaviour {
         Behaviour {
             minimize_on_launch: self.minimize_on_launch,
@@ -211,6 +231,10 @@ impl Default for Settings {
             env_vars: String::new(),
             check_updates: true,
             skipped_version: String::new(),
+            sort_by: SortBy::Name,
+            ui_scale: 1.0,
+            show_playtime: true,
+            default_loader: Loader::None,
         }
     }
 }

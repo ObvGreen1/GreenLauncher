@@ -1,6 +1,6 @@
 //! Main window, dialogs and console.
 
-use crate::data::{self, Account, Instance, Loader, Settings};
+use crate::data::{self, Account, Instance, Loader, Settings, SortBy};
 use crate::icons::Icons;
 mod browser;
 mod editor;
@@ -124,6 +124,7 @@ impl App {
         let settings = data::load_settings();
         theme::load_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, &settings.theme);
+        cc.egui_ctx.set_zoom_factor(settings.zoom());
         let (events_tx, events) = channel();
         let (jobs_tx, jobs) = channel();
         let mut app = Self {
@@ -194,6 +195,7 @@ impl App {
         net::configure(&self.settings.proxy);
         net::clear_cache();
         theme::apply(ctx, &self.settings.theme);
+        ctx.set_zoom_factor(self.settings.zoom());
         if self.settings_draft.is_some() {
             self.settings_draft = Some(self.settings.clone());
         }
@@ -394,7 +396,7 @@ impl App {
             types: [true, false, false, false, false],
             versions: Vec::new(),
             picked: None,
-            loader: Loader::None,
+            loader: self.settings.default_loader,
             status: "Loading version manifest...".into(),
             busy: false,
             progress: Arc::default(),
@@ -518,7 +520,9 @@ impl App {
         let total: u64 = self.instances.iter().map(|i| i.playtime_seconds).sum();
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format!("Total playtime: {}", widgets::short_time(total))).size(12.0));
+                if self.settings.show_playtime {
+                    ui.label(RichText::new(format!("Total playtime: {}", widgets::short_time(total))).size(12.0));
+                }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let mut text = match self.selected_instance() {
                         Some(i) => {
@@ -527,7 +531,10 @@ impl App {
                                 let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
                                 text += &format!(", last played {}", widgets::ago(i.last_played, now));
                             }
-                            text + &format!(", total played for {}", widgets::short_time(i.playtime_seconds))
+                            if self.settings.show_playtime {
+                                text += &format!(", total played for {}", widgets::short_time(i.playtime_seconds));
+                            }
+                            text
                         }
                         None => "No instance selected".into(),
                     };
@@ -614,7 +621,16 @@ impl App {
             return;
         }
         // Groups in order, ungrouped last.
-        visible.sort_by_key(|i| (i.group.is_empty(), i.group.to_lowercase(), i.group.clone(), widgets::natural_key(&i.name)));
+        let sort = self.settings.sort_by;
+        visible.sort_by_key(|i| {
+            // Most recent and most played come first, so those numbers are reversed.
+            let rank = match sort {
+                SortBy::Name => 0,
+                SortBy::LastPlayed => u64::MAX - i.last_played,
+                SortBy::Playtime => u64::MAX - i.playtime_seconds,
+            };
+            (i.group.is_empty(), i.group.to_lowercase(), i.group.clone(), rank, widgets::natural_key(&i.name))
+        });
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for members in visible.chunk_by(|a, b| a.group == b.group) {
                 let group = &members[0].group;
@@ -641,13 +657,11 @@ impl App {
     fn instance_tile(&mut self, ui: &mut egui::Ui, p: &Palette, inst: &Instance) {
         let selected = self.selected.as_deref() == Some(&inst.id);
         let running = self.running.contains_key(&inst.id);
-        let response = widgets::tile(ui, p, &inst.name, selected, running).on_hover_text(format!(
-            "{}\n{} {}\nPlayed {}",
-            inst.name,
-            inst.mc_version,
-            inst.loader.label(),
-            widgets::short_time(inst.playtime_seconds)
-        ));
+        let mut about = format!("{}\n{} {}", inst.name, inst.mc_version, inst.loader.label());
+        if self.settings.show_playtime {
+            about += &format!("\nPlayed {}", widgets::short_time(inst.playtime_seconds));
+        }
+        let response = widgets::tile(ui, p, &inst.name, selected, running).on_hover_text(about);
         if response.clicked() || response.secondary_clicked() {
             self.selected = Some(inst.id.clone());
         }
