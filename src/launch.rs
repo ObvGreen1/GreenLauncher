@@ -260,6 +260,7 @@ pub fn run(mut inst: Instance, account: Account, settings: Settings, slot: Child
 
         let env = parse_env(&settings.env_vars);
         std::fs::create_dir_all(inst.minecraft_dir()).map_err(|e| e.to_string())?;
+        crate::folders::ensure_links(&inst)?;
         run_hook(&settings.commands.pre_launch, &inst, &env, &sink)?;
 
         // A wrapper program receives the Java command as its arguments.

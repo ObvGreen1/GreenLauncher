@@ -265,6 +265,10 @@ fn remove_tree(path: &Path) -> io::Result<()> {
 }
 
 fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
+    // Links to chosen folders are not data of ours; they are made again before a launch.
+    if crate::folders::is_managed_link(src) {
+        return Ok(());
+    }
     let meta = fs::symlink_metadata(src)?;
     if meta.file_type().is_symlink() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("symlink not supported: {}", src.display())));
@@ -316,6 +320,7 @@ fn verify_tree(src: &Path, dst: &Path) -> Result<(), String> {
             Ok(fs::read_dir(dir)
                 .map_err(|e| format!("{}: {e}", dir.display()))?
                 .flatten()
+                .filter(|e| !crate::folders::is_managed_link(&e.path()))
                 .map(|e| e.file_name().to_string_lossy().into_owned())
                 .collect())
         };
@@ -780,6 +785,28 @@ mod tests {
         for item in OWN_ITEMS {
             assert!(!from.join(item).exists(), "{item} should have been removed");
         }
+    }
+
+    #[test]
+    fn moving_data_leaves_chosen_folders_where_they_are() {
+        let tmp = Temp(temp("linked"));
+        let (from, to, shared) = (tmp.0.join("from"), tmp.0.join("to"), tmp.0.join("shared"));
+        fs::create_dir_all(from.join("instances/a/minecraft")).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&to).unwrap();
+        fs::write(shared.join("keep.jar"), b"keep").unwrap();
+        let mut inst: crate::data::Instance = serde_json::from_str(r#"{"id":"a","name":"a"}"#).unwrap();
+        inst.path = from.join("instances/a");
+        inst.save().unwrap();
+        crate::folders::choose(&mut inst, "mods", &shared).unwrap();
+
+        let copied = copy_all(&from, &to).unwrap();
+        assert!(delete_old_items(&from, &copied).is_empty());
+        assert!(shared.join("keep.jar").is_file());
+        assert!(!to.join("instances/a/minecraft/mods").exists());
+        inst.path = to.join("instances/a");
+        crate::folders::ensure_links(&inst).unwrap();
+        assert!(to.join("instances/a/minecraft/mods/keep.jar").is_file());
     }
 
     #[test]

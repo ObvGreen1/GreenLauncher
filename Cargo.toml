@@ -26,6 +26,7 @@ sha2 = "0.10"
 winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies]
+junction = "1"
 winreg = "0.52"
 
 [profile.release]

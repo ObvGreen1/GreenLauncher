@@ -3,6 +3,7 @@
 use super::browser::Browser;
 use super::{log_view, open_folder, App};
 use crate::data::{self, Instance, Loader};
+use crate::folders;
 use crate::game::{self, VersionEntry};
 use crate::icons::Source;
 use crate::modrinth::{self, Kind, Local, Target, Version};
@@ -305,7 +306,7 @@ impl App {
                 self.scan_content(d, inst, kind);
             }
             egui::SidePanel::right("editor-actions").exact_width(170.0).resizable(false).frame(frame).show(ctx, |ui| {
-                self.content_actions(ui, d, inst, kind);
+                egui::ScrollArea::vertical().show(ui, |ui| self.content_actions(ui, d, inst, kind));
             });
         }
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
@@ -578,6 +579,7 @@ impl App {
                     });
                 }
             }
+            self.folder_controls(ui, d, inst, kind.dir_name());
             ui.separator();
             if action(ui, any, "Remove") {
                 d.delete = chosen.iter().map(|i| i.path.clone()).collect();
@@ -617,6 +619,48 @@ impl App {
         });
     }
 
+    /// Choosing another location for one of the instance's folders, and importing into it.
+    fn folder_controls(&mut self, ui: &mut egui::Ui, d: &mut Editor, inst: &Instance, name: &'static str) {
+        let p = crate::theme::palette();
+        // Links must not change under a running game.
+        let idle = !d.busy && !self.running.contains_key(&inst.id);
+        let custom = inst.content_dir(name);
+        if let Some(dir) = &custom {
+            // Only the folder's own name fits here; the whole path is in the tooltip.
+            let short = dir.file_name().map_or_else(|| dir.display().to_string(), |n| n.to_string_lossy().into_owned());
+            let (text, color) = if dir.is_dir() { (format!("Using: {short}"), p.muted) } else { (format!("Missing: {short}"), p.danger) };
+            ui.add(egui::Label::new(RichText::new(text).small().color(color)).truncate()).on_hover_text(dir.display().to_string());
+        }
+        let choose = ui.add_enabled(idle, egui::Button::new("Choose folder..."));
+        if choose.on_hover_text("Use a folder somewhere else. The current files are kept and come back with the default.").clicked() {
+            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                let mut updated = inst.clone();
+                self.editor_task(d, "Switching folder...", move || {
+                    folders::choose(&mut updated, name, &dir).map_err(|e| e.to_string())?;
+                    Ok(format!("Now using {}.", dir.display()))
+                });
+            }
+        }
+        if custom.is_some() && ui.add_enabled(idle, egui::Button::new("Use default folder")).clicked() {
+            let mut updated = inst.clone();
+            self.editor_task(d, "Restoring the default folder...", move || {
+                folders::reset(&mut updated, name).map_err(|e| e.to_string())?;
+                Ok("Using the instance's own folder again.".into())
+            });
+        }
+        let missing = custom.as_ref().is_some_and(|dir| !dir.is_dir());
+        let import = ui.add_enabled(idle && !missing, egui::Button::new("Import folder..."));
+        if import.on_hover_text("Copy everything inside a folder into this one").clicked() {
+            if let Some(from) = rfd::FileDialog::new().pick_folder() {
+                let to = inst.folder(name);
+                self.editor_task(d, "Importing...", move || {
+                    let (added, skipped) = folders::import(&from, &to).map_err(|e| e.to_string())?;
+                    Ok(format!("Imported {added} item(s), skipped {skipped} already present."))
+                });
+            }
+        }
+    }
+
     fn open_or_report(&mut self, d: &mut Editor, path: PathBuf) {
         if let Err(e) = open_folder(path) {
             d.status = format!("Could not open folder: {e}");
@@ -637,11 +681,13 @@ impl App {
                 });
             });
             if ok {
+                let roots: Vec<PathBuf> =
+                    std::iter::once(inst.minecraft_dir()).chain(folders::NAMES.iter().map(|n| inst.folder(n))).collect();
                 let failed = std::mem::take(&mut d.delete)
                     .into_iter()
                     .filter(|path| {
-                        // Only ever remove things inside this instance.
-                        if !path.starts_with(inst.minecraft_dir()) {
+                        // Only ever remove things inside this instance or its chosen folders.
+                        if !roots.iter().any(|root| path != root && path.starts_with(root)) {
                             return true;
                         }
                         let result = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
@@ -782,9 +828,12 @@ impl App {
             worlds.sort_by_key(|w| std::cmp::Reverse(w.1));
             worlds
         }).to_vec();
-        if ui.button("Open saves folder").clicked() {
-            self.open_or_report(d, inst.saves_dir());
-        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Open saves folder").clicked() {
+                self.open_or_report(d, inst.saves_dir());
+            }
+            self.folder_controls(ui, d, inst, "saves");
+        });
         if worlds.is_empty() {
             ui.label(RichText::new("No worlds yet.").color(p.muted));
         }
@@ -808,7 +857,7 @@ impl App {
     }
 
     fn screenshots_page(&mut self, ui: &mut egui::Ui, d: &mut Editor, inst: &Instance, p: &Palette) {
-        let dir = inst.minecraft_dir().join("screenshots");
+        let dir = inst.folder("screenshots");
         let shots = d.screenshots.cached(DIR_TTL, || {
             let mut shots: Vec<PathBuf> = std::fs::read_dir(&dir)
                 .into_iter()
@@ -821,9 +870,12 @@ impl App {
             shots.reverse();
             shots
         }).to_vec();
-        if ui.button("Open screenshots folder").clicked() {
-            self.open_or_report(d, dir);
-        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Open screenshots folder").clicked() {
+                self.open_or_report(d, dir);
+            }
+            self.folder_controls(ui, d, inst, "screenshots");
+        });
         if shots.is_empty() {
             ui.label(RichText::new("No screenshots yet. Press F2 in game.").color(p.muted));
         }

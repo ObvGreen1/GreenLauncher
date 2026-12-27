@@ -464,6 +464,8 @@ pub struct Instance {
     pub notes: String,
     /// A built-in icon name, `letter`, `file:<name>` in the instance folder, or empty.
     pub icon: String,
+    /// Chosen locations for folders such as `mods` or `saves`, keyed by folder name.
+    pub content_dirs: std::collections::BTreeMap<String, String>,
     /// Where this instance was loaded from; not stored in instance.json.
     #[serde(skip)]
     pub path: PathBuf,
@@ -557,7 +559,17 @@ impl Instance {
         self.minecraft_dir().join("natives")
     }
     pub fn saves_dir(&self) -> PathBuf {
-        self.minecraft_dir().join("saves")
+        self.folder("saves")
+    }
+
+    /// The chosen location of a folder, if the instance does not use its own.
+    pub fn content_dir(&self, name: &str) -> Option<PathBuf> {
+        self.content_dirs.get(name).filter(|p| !p.is_empty()).map(PathBuf::from)
+    }
+
+    /// Where `mods`, `saves` and the like are read from.
+    pub fn folder(&self, name: &str) -> PathBuf {
+        self.content_dir(name).unwrap_or_else(|| self.minecraft_dir().join(name))
     }
 
     pub fn save(&self) -> io::Result<()> {

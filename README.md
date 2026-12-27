@@ -19,6 +19,7 @@ Not affiliated with Mojang or Microsoft. Minecraft is a trademark of Mojang AB.
 - Built-in or custom instance icons, and instance renaming
 - SOCKS5 / HTTP proxy support
 - Desktop shortcuts that launch an instance directly
+- Per-instance choice of where mods, packs, worlds and screenshots live, and folder import
 - One-click updates from inside the launcher
 
 ## Download

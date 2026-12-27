@@ -110,7 +110,7 @@ impl Kind {
         }
     }
     pub fn dir(self, inst: &Instance) -> PathBuf {
-        inst.minecraft_dir().join(self.dir_name())
+        inst.folder(self.dir_name())
     }
 }
 

@@ -2,6 +2,7 @@
 
 mod cache;
 mod data;
+mod folders;
 mod game;
 mod icons;
 mod launch;

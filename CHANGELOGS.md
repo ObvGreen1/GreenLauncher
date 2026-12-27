@@ -2,6 +2,12 @@
 
 All notable changes to GreenLauncher. Downloads are on the [releases page](../../releases).
 
+## Unreleased
+
+### Added
+- Choose another folder for an instance's mods, resource packs, shader packs, worlds or screenshots.
+- Import everything inside a folder into any of those.
+
 ## 1.4.0 - 2026-12-27
 
 ### Added
