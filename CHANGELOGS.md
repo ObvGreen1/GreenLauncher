@@ -2,7 +2,7 @@
 
 All notable changes to GreenLauncher. Downloads are on the [releases page](../../releases).
 
-## Unreleased
+## 1.5.0 - 2026-12-29
 
 ### Added
 - Choose another folder for an instance's mods, resource packs, shader packs, worlds or screenshots.
@@ -10,6 +10,7 @@ All notable changes to GreenLauncher. Downloads are on the [releases page](../..
 - Importing mods can also bring their config folder, optionally replacing yours with a backup.
 
 ### Changed
+- Game assets are shared between instances, so they download only once. Existing files are reused.
 - Buttons and other controls have outlines.
 - Errors block the window until acknowledged.
 - Opening an already open window brings it to the front.
