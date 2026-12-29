@@ -42,12 +42,12 @@ By default everything is stored in `%APPDATA%\GreenLauncher`, separate from the 
 │   └── <instance name>\
 │       ├── instance.json
 │       └── minecraft\  mods, saves, resource packs, shader packs
-├── game-assets\    sounds and textures, shared by all instances
+├── game-assets\        sounds and textures, shared by all instances
 ├── runtimes\           downloaded Java runtimes
 └── logs\               launch logs
 ```
 
-In **Settings → Data folder** you can **Change...** to another folder (for example `D:\Games\GreenLauncher`), **Reset to default**, or **Open** the current folder. When changing, you can move your existing instances, runtimes, accounts, settings and logs to the new folder, or just switch to a fresh one. Moving copies and verifies every file before removing the old ones, updates saved Java paths, and leaves unrelated files in the new folder alone. Desktop shortcuts keep working because they launch by instance id.
+In **Settings → Data folder** you can **Change...** to another folder (for example `D:\Games\GreenLauncher`), **Reset to default**, or **Open** the current folder. When changing, you can move your existing instances, runtimes, game assets, accounts, settings and logs to the new folder, or just switch to a fresh one. Moving copies and verifies every file before removing the old ones, updates saved Java paths, and leaves unrelated files in the new folder alone. Desktop shortcuts keep working because they launch by instance id.
 
 The chosen folder is remembered in `%APPDATA%\GreenLauncher\location.json`, which stays in the default folder and is never moved. Setting `GREENLAUNCHER_DIR` overrides both the default and that pointer file.
 
