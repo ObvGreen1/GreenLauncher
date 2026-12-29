@@ -43,6 +43,10 @@ impl App {
         let bar = |x: f32, y: f32| egui::Frame::none().fill(p.background).inner_margin(egui::Margin::symmetric(x, y));
         egui::TopBottomPanel::top("toolbar").frame(bar(10.0, 7.0)).show(ctx, |ui| self.toolbar(ui, &p));
         egui::TopBottomPanel::bottom("status").frame(bar(12.0, 6.0)).show(ctx, |ui| self.status_bar(ui, &p));
+        // Panels stack upwards, so this one sits just above the status bar.
+        if self.update_waiting() {
+            egui::TopBottomPanel::bottom("update").frame(bar(12.0, 6.0)).show(ctx, |ui| self.update_bar(ui, &p));
+        }
         egui::SidePanel::right("side")
             .exact_width(196.0)
             .resizable(false)

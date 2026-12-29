@@ -84,6 +84,38 @@ impl App {
         });
     }
 
+    /// True while a newer release is known and not yet installed.
+    pub(super) fn update_waiting(&self) -> bool {
+        matches!(self.updates.state, UpdateState::Available(_) | UpdateState::Installing(_))
+    }
+
+    /// The strip above the status bar. It stays until the launcher is up to date,
+    /// even after the question was dismissed.
+    pub(super) fn update_bar(&mut self, ui: &mut egui::Ui, p: &crate::theme::Palette) {
+        let (release, progress) = match &self.updates.state {
+            UpdateState::Available(release) => (Some(release.clone()), None),
+            UpdateState::Installing(progress) => (None, Some(*progress.lock().unwrap())),
+            _ => return,
+        };
+        ui.horizontal(|ui| {
+            if let Some(release) = release {
+                let text = format!("GreenLauncher {} is available. You have {}.", release.version, update::CURRENT);
+                ui.label(RichText::new(text).color(p.accent).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let button = egui::Button::new(RichText::new("Update now").color(p.ink).strong()).fill(p.accent);
+                    if ui.add(button).clicked() {
+                        // The question box shows progress and anything that stops the update.
+                        self.updates.prompt = true;
+                        self.install_update(release);
+                    }
+                });
+            } else if let Some(progress) = progress {
+                ui.label("Downloading the update...");
+                ui.add(egui::ProgressBar::new(progress).show_percentage().fill(p.accent));
+            }
+        });
+    }
+
     pub(super) fn update_prompt(&mut self, ctx: &egui::Context) {
         if !self.updates.prompt {
             return;

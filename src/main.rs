@@ -45,7 +45,7 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("GreenLauncher")
+            .with_title(concat!("GreenLauncher ", env!("CARGO_PKG_VERSION")))
             .with_icon(app_icon())
             .with_inner_size([1000.0, 640.0])
             .with_min_inner_size([820.0, 520.0]),
