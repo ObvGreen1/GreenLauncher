@@ -7,6 +7,20 @@ All notable changes to GreenLauncher. Downloads are on the [releases page](../..
 ### Added
 - Choose another folder for an instance's mods, resource packs, shader packs, worlds or screenshots.
 - Import everything inside a folder into any of those.
+- Importing mods can also bring their config folder, optionally replacing yours with a backup.
+
+### Changed
+- Buttons and other controls have outlines.
+- Errors block the window until acknowledged.
+- Opening an already open window brings it to the front.
+- Source files are split into modules, each under 500 lines.
+
+### Fixed
+- Downloads are retried and verified, and use the Windows TLS stack, fixing "peer closed connection" errors.
+- Forge installs for 1.7.10 through 1.20.x, which failed before.
+- Missing sounds on very old versions.
+- Log4Shell hardening for old versions, and very long command lines.
+- A clear message when a custom Java path is the wrong version.
 
 ## 1.4.0 - 2026-12-27
 

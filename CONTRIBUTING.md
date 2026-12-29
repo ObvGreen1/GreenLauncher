@@ -47,11 +47,15 @@ The launcher is written in Rust with [egui](https://github.com/emilk/egui).
 | `src/game.rs` | Game, Java and mod loader downloads |
 | `src/launch.rs` | Launching and desktop shortcuts |
 | `src/modrinth.rs` | Modrinth search and install |
-| `src/net.rs` | HTTP and proxy support |
+| `src/net.rs` | HTTP, retries and proxy support |
+| `src/forge.rs` | Forge installation |
+| `src/folders.rs` | Chosen instance folders and importing |
 | `src/update.rs` | In-app updates from GitHub releases |
 | `assets/` | App icon and the script that draws it |
 
 `src/main/`, `src/test/` and the Gradle files are left over from the earlier Java version. They are ignored by git and are not part of the repository; new work goes into the Rust code.
+
+Larger files have a folder of the same name beside them (`src/data/`, `src/ui/editor/` and so on). Keep each file under 500 lines.
 
 ## Pull requests
 
