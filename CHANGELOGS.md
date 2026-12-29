@@ -2,6 +2,12 @@
 
 All notable changes to GreenLauncher. Downloads are on the [releases page](../../releases).
 
+## 1.5.1 - 2026-12-29
+
+### Added
+- The window title shows the version.
+- A bar above the status bar offers the update while the launcher is out of date.
+
 ## 1.5.0 - 2026-12-29
 
 ### Added
