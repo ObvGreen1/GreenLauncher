@@ -20,7 +20,7 @@ use std::sync::{OnceLock, RwLock};
 
 pub const POINTER_FILE: &str = "location.json";
 /// The only items moved between data folders. Anything else in the target folder is left alone.
-pub const OWN_ITEMS: &[&str] = &["instances", "runtimes", "accounts.json", "settings.json", "logs"];
+pub const OWN_ITEMS: &[&str] = &["instances", "runtimes", "game-assets", "accounts.json", "settings.json", "logs"];
 const TEXT_EXTS: &[&str] = &["json", "log", "txt"];
 
 #[derive(Serialize, Deserialize)]

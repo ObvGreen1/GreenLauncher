@@ -179,8 +179,9 @@ impl Instance {
     pub fn libraries_dir(&self) -> PathBuf {
         self.minecraft_dir().join("libraries")
     }
+    /// Shared by every instance, so game files are only downloaded once.
     pub fn assets_dir(&self) -> PathBuf {
-        self.minecraft_dir().join("assets")
+        launcher_dir().join("game-assets")
     }
     pub fn natives_dir(&self) -> PathBuf {
         self.minecraft_dir().join("natives")

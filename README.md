@@ -42,6 +42,7 @@ By default everything is stored in `%APPDATA%\GreenLauncher`, separate from the 
 │   └── <instance name>\
 │       ├── instance.json
 │       └── minecraft\  mods, saves, resource packs, shader packs
+├── game-assets\    sounds and textures, shared by all instances
 ├── runtimes\           downloaded Java runtimes
 └── logs\               launch logs
 ```

@@ -34,9 +34,14 @@ pub(crate) fn copy_legacy_assets(index: &Value, objects: &Path, dir: &Path) -> R
         let safe = Path::new(name).components().all(|c| matches!(c, std::path::Component::Normal(_)));
         let Some(hash) = object["hash"].as_str().filter(|h| h.len() == 40 && safe) else { continue };
         let target = dir.join(name);
-        if !target.exists() {
+        let size = object["size"].as_u64();
+        if !(Expected { size, ..Default::default() }).present(&target) {
             fs::create_dir_all(target.parent().ok_or("Asset without a folder")?).map_err(err)?;
-            fs::copy(objects.join(&hash[..2]).join(hash), &target).map_err(|e| format!("{name}: {e}"))?;
+            // Copied aside first: other instances read this folder too.
+            let staged = target.with_extension(format!("copying{}", std::process::id()));
+            fs::copy(objects.join(&hash[..2]).join(hash), &staged)
+                .and_then(|_| fs::rename(&staged, &target))
+                .map_err(|e| format!("{name}: {e}"))?;
         }
     }
     Ok(())
@@ -45,6 +50,10 @@ pub(crate) fn copy_legacy_assets(index: &Value, objects: &Path, dir: &Path) -> R
 pub fn ensure_assets(inst: &Instance, version: &Value, progress: Progress) -> Result<()> {
     let chain_list = chain(inst, version)?;
     let info = chain_list.iter().find_map(|v| v.get("assetIndex")).ok_or("No assetIndex found")?;
+    // Reuse what instances downloaded for themselves before assets were shared.
+    for other in crate::data::load_instances() {
+        shared::adopt_assets(&other.minecraft_dir().join("assets"), &inst.assets_dir());
+    }
     let index = asset_index(inst, info)?;
     let objects_dir = inst.assets_dir().join("objects");
     let path_of = |hash: &str| objects_dir.join(&hash[..2]).join(hash);

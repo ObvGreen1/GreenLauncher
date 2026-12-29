@@ -3,6 +3,7 @@
 mod libraries;
 pub(crate) use libraries::*;
 mod assets;
+mod shared;
 pub(crate) use assets::*;
 mod java;
 pub(crate) use java::*;
@@ -92,7 +93,12 @@ fn file_stamp(path: &Path) -> Option<(u64, u64)> {
 /// Writes through a temporary file, so a crash cannot leave half a file behind.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::create_dir_all(path.parent().ok_or("File has no folder")?).map_err(err)?;
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    // Shared files are often already right, and may be open in a running game.
+    if fs::read(path).is_ok_and(|old| old == bytes) {
+        return Ok(());
+    }
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let tmp = path.with_extension(format!("tmp{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
     fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, path)).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("{}: {e}", path.display())
