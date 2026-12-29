@@ -1,5 +1,6 @@
 //! Mojang metadata, game downloads, Java runtimes and mod loaders.
 
+pub use crate::forge::install_forge;
 use crate::data::{self, Instance, Settings};
 use crate::net::{self, Expected, Result};
 use serde_json::Value;
@@ -54,7 +55,7 @@ pub fn manifest() -> Result<Vec<VersionEntry>> {
     Ok(CACHE.get_or_init(|| list).clone())
 }
 
-fn version_json_path(inst: &Instance, id: &str) -> PathBuf {
+pub(crate) fn version_json_path(inst: &Instance, id: &str) -> PathBuf {
     inst.versions_dir().join(id).join(format!("{id}.json"))
 }
 
@@ -80,7 +81,7 @@ fn file_stamp(path: &Path) -> Option<(u64, u64)> {
 }
 
 /// Writes through a temporary file, so a crash cannot leave half a file behind.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::create_dir_all(path.parent().ok_or("File has no folder")?).map_err(err)?;
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, path)).map_err(|e| {
@@ -90,12 +91,12 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Size and hash as Mojang's metadata lists them.
-fn expected(info: &Value) -> Expected<'_> {
+pub(crate) fn expected(info: &Value) -> Expected<'_> {
     Expected { size: info["size"].as_u64().filter(|s| *s > 0), sha1: info["sha1"].as_str().filter(|s| s.len() == 40), sha256: None }
 }
 
 /// Downloads `url` unless a file of the expected size is already there.
-fn ensure_file(url: &str, target: &Path, expected: Expected, progress: &dyn Fn(f32)) -> Result<()> {
+pub(crate) fn ensure_file(url: &str, target: &Path, expected: Expected, progress: &dyn Fn(f32)) -> Result<()> {
     if expected.present(target) {
         return Ok(());
     }
@@ -423,6 +424,10 @@ pub fn required_major(root: Option<&Value>, mc_version: &str) -> u32 {
     if let Some(major) = root.and_then(|r| r["javaVersion"]["majorVersion"].as_u64()) {
         return major as u32;
     }
+    let first = mc_version.split(['.', '-', 'w']).next().and_then(|p| p.parse::<u32>().ok());
+    if let Some(year) = first.filter(|first| *first > 1) {
+        return if year >= 26 { 25 } else { 21 };
+    }
     let mut parts = mc_version.split('.').skip(1).map(|p| p.split('-').next().unwrap_or("").parse::<u32>());
     let Some(Ok(minor)) = parts.next() else { return 21 };
     let patch = parts.next().and_then(|p| p.ok()).unwrap_or(0);
@@ -455,6 +460,30 @@ fn unzip(archive: &Path, dir: &Path) -> Result<()> {
 }
 
 /// java.exe from the override path, or a JRE downloaded from Adoptium.
+/// The major version `java -version` reports: `"1.8.0_402"` is 8, `"17.0.2"` is 17.
+fn java_version_of(output: &str) -> Option<u32> {
+    let quoted = output.split("version \"").nth(1)?.split('"').next()?;
+    let mut parts = quoted.split(['.', '_', '-', '+']).map(|p| p.parse::<u32>().ok());
+    match parts.next()?? {
+        1 => parts.next()?,
+        major => Some(major),
+    }
+}
+
+/// Explains a Java that cannot run this game, rather than letting the game crash on it.
+fn check_java(java: PathBuf, major: u32) -> Result<PathBuf> {
+    let mut cmd = Command::new(&java);
+    cmd.arg("-version");
+    let found = hide_window(&mut cmd).output().ok().and_then(|o| java_version_of(&String::from_utf8_lossy(&o.stderr)));
+    match found {
+        // Java 8 era games and their mod loaders break on newer Java.
+        Some(found) if found < major || (major == 8 && found > 8) => Err(format!(
+            "The chosen Java is version {found}, but this Minecraft needs Java {major}. Clear the Java path to have the right one downloaded."
+        )),
+        _ => Ok(java),
+    }
+}
+
 pub fn resolve_java(inst: &Instance, settings: &Settings, major: u32, progress: Progress) -> Result<PathBuf> {
     let custom = if inst.java_path_override.trim().is_empty() {
         settings.default_java_path.trim()
@@ -464,10 +493,10 @@ pub fn resolve_java(inst: &Instance, settings: &Settings, major: u32, progress: 
     if !custom.is_empty() {
         let in_home = Path::new(custom).join("bin").join("java.exe");
         if in_home.is_file() {
-            return Ok(in_home);
+            return check_java(in_home, major);
         }
         if Path::new(custom).is_file() {
-            return Ok(custom.into());
+            return check_java(custom.into(), major);
         }
         return Err(format!("Java override path invalid: {custom}"));
     }
@@ -545,56 +574,6 @@ pub fn latest_forge(mc_version: &str) -> Result<String> {
     versions.into_iter().max_by_key(key).map(str::to_string).ok_or(format!("No Forge version found for {mc_version}"))
 }
 
-/// Runs the official Forge installer headlessly and returns the version id to launch.
-pub fn install_forge(inst: &Instance, settings: &Settings, wanted: &str, progress: Progress) -> Result<String> {
-    ensure_vanilla(inst, progress)?;
-    let root = load_version(inst, &inst.mc_version)?;
-    let java = resolve_java(inst, settings, required_major(Some(&root), &inst.mc_version), progress)?;
-    let loader = if wanted.trim().is_empty() { latest_forge(&inst.mc_version)? } else { wanted.trim().to_string() };
-    let coord = format!("{}-{loader}", inst.mc_version);
-    let installer = data::launcher_dir().join("cache").join(format!("forge-{coord}-installer.jar"));
-    if !installer.exists() {
-        let url = format!("https://maven.minecraftforge.net/net/minecraftforge/forge/{coord}/forge-{coord}-installer.jar");
-        net::download(&url, &installer, progress)?;
-    }
-    // The installer refuses to run without a launcher profile file.
-    let profiles = inst.minecraft_dir().join("launcher_profiles.json");
-    if !profiles.exists() {
-        fs::write(&profiles, r#"{"profiles":{}}"#).map_err(err)?;
-    }
-    let run = || -> Result<(std::process::ExitStatus, String)> {
-        let mut cmd = Command::new(&java);
-        cmd.arg("-jar").arg(&installer).arg("--installClient").arg(inst.minecraft_dir()).current_dir(inst.minecraft_dir());
-        let out = hide_window(&mut cmd).output().map_err(err)?;
-        let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        Ok((out.status, log))
-    };
-    let (mut status, mut log) = run()?;
-    if !status.success() {
-        // The installer downloads on its own, without retries, and keeps what it finished.
-        (status, log) = run()?;
-    }
-    if !status.success() {
-        // A damaged installer would fail forever, so the next try downloads it afresh.
-        let _ = fs::remove_file(&installer);
-        let start = log.char_indices().rev().nth(3000).map_or(0, |(i, _)| i);
-        return Err(format!("Forge installer failed ({status}):\n{}", &log[start..]));
-    }
-    let mut id = format!("{}-forge-{loader}", inst.mc_version);
-    if !version_json_path(inst, &id).exists() {
-        // Older versions name the folder differently.
-        id = fs::read_dir(inst.versions_dir())
-            .map_err(err)?
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .find(|n| n.to_lowercase().contains("forge") && n.contains(&loader))
-            .ok_or(format!("Forge install produced no version json:\n{log}"))?;
-    }
-    let json = load_version(inst, &id)?;
-    ensure_libraries(inst, &json, progress)?;
-    Ok(id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,6 +599,15 @@ mod tests {
         assert!(!rules_allow(&json!({"rules":[{"action":"allow","features":{"is_demo_user":true}}]})));
         assert!(rules_allow(&json!({})));
         assert_eq!(natives_classifier(&json!({"natives":{"windows":"natives-windows-${arch}"}})).unwrap(), "natives-windows-64");
+    }
+
+    #[test]
+    fn reads_java_versions() {
+        assert_eq!(java_version_of("openjdk version \"1.8.0_402\""), Some(8));
+        assert_eq!(java_version_of("java version \"21\" 2023-09-19"), Some(21));
+        assert_eq!(java_version_of("openjdk version \"17.0.2\""), Some(17));
+        assert_eq!(java_version_of("not java"), None);
+        assert_eq!(required_major(None, "26.3"), 25);
     }
 
     #[test]

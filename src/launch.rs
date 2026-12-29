@@ -106,7 +106,7 @@ fn build_command(inst: &Instance, account: &Account, settings: &Settings, versio
     vars.insert("auth_session", "0".into());
     vars.insert("auth_xuid", "0".into());
     vars.insert("clientid", "greenlauncher".into());
-    vars.insert("user_type", "offline".into());
+    vars.insert("user_type", "legacy".into());
     vars.insert("user_properties", "{}".into());
     vars.insert("version_name", version["id"].as_str().unwrap_or_default().into());
     vars.insert("version_type", root["type"].as_str().unwrap_or("release").into());
@@ -131,6 +131,8 @@ fn build_command(inst: &Instance, account: &Account, settings: &Settings, versio
     args.extend(split_args(&settings.custom_java_args));
     args.push("-Dorg.lwjgl.opengl.Display.allowSoftwareOpenGL=true".into());
     args.extend(substitute(&jvm, &vars));
+    // A second guard against Log4Shell, for versions Mojang ships no logging setup for.
+    args.push("-Dlog4j2.formatMsgNoLookups=true".into());
     args.extend(game::log_config(inst, root)?);
     let main_class = version["mainClass"].as_str().ok_or("Version has no mainClass")?;
     // Windows limits a command line to 32,767 characters, which long folders and many
